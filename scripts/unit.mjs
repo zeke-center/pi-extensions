@@ -3631,6 +3631,36 @@ allOk =
 		'ok("真机原样场景：开启→关闭（只动 enabled）能被识别", !!buildRoleNotice({ enabled: true, router: "off" }, { enabled: false, router: "off" }));',
 	], { PI_CODING_AGENT_DIR: join(tmp, "agent-sa2") }) && allOk;
 
+// ---------- 套件：分屏启动脚本（issue #1：生成物引用未定义 stripBom → pane 里 node 一启动就崩） ----------
+// 这个套件的价值就在「修复前必红」：生成物是**独立文件**，看不到本模块 import 的任何符号。
+bundle("delegate.ts", "delegate-launcher.mjs");
+allOk =
+	runSuite(
+		"delegate：分屏启动脚本（纯 ASCII / 自备 stripBom / 真跑一次）",
+		join(tmp, "delegate-launcher.mjs"),
+		[
+			'const __lsrc = launcherSource();',
+			'ok("启动脚本：整个产物都在 ASCII 范围（跨平台/编码安全）", /^[\\x00-\\x7F]*$/.test(__lsrc));',
+			'ok("启动脚本：自带 stripBom 定义（不再依赖本模块的 import）", __lsrc.includes("const stripBom ="));',
+			'// 真跑一遍：产物原样落盘，payload 用**带 UTF-8 BOM** 的 JSON（2.10.3 的 BOM 事故场景）',
+			'const { spawnSync } = await import("node:child_process");',
+			'const ldir = join(tmpdir(), "sa-launcher-unit");',
+			'mkdirSync(ldir, { recursive: true });',
+			'const lmjs = join(ldir, "sa-pane-unit.mjs");',
+			'const ljson = join(ldir, "sa-pane-unit.json");',
+			'rmSync(ljson + ".pid", { force: true });',
+			'writeFileSync(lmjs, __lsrc, "utf8");',
+			'// worker = 立刻退出的空进程：只验证 launcher 自己能跑完（读 JSON → spawn → 落 pid）',
+			'writeFileSync(ljson, String.fromCharCode(0xFEFF) + JSON.stringify({ node: process.execPath, args: ["-e", ""], env: {} }), "utf8");',
+			'const lrun = spawnSync(process.execPath, [lmjs, ljson], { encoding: "utf8", timeout: 15000 });',
+			'ok("真跑 node <mjs> <json>：退出码 0（修复前必红：ReferenceError: stripBom is not defined）", lrun.status === 0);',
+			'ok("真跑：stderr 里没有 ReferenceError", !String(lrun.stderr || "").includes("ReferenceError"));',
+			'ok("真跑：同目录写出了 .pid（worker pid 已落盘）", existsSync(ljson + ".pid"));',
+			'rmSync(ldir, { recursive: true, force: true });',
+		],
+		{ PI_CODING_AGENT_DIR: join(tmp, "agent-launcher") },
+	) && allOk;
+
 rmSync(tmp, { recursive: true, force: true });
 
 if (allOk) {

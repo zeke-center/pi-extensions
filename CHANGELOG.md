@@ -2,6 +2,27 @@
 
 格式要求：每个版本用 `## x.y.z` 开头（pi 靠它解析，用于更新后显示「Extension Updates」）。
 
+## 2.10.4
+
+**修复：v2.10.3 分屏（split / tab）100% 降级成 rpc（issue #1）**
+
+根因：`launcherSource()` 生成的 `.mjs` 是个**独立文件**，跑在扩展模块作用域之外 —— 它却调用了本模块
+`import` 进来的 `stripBom`（shared.ts）。生成物里既没 import 也没定义 → pane 里 `node <mjs> <json>`
+一启动就 `ReferenceError: stripBom is not defined` → pane 里的 pi 从未起来 → 20s 交付超时 → 每次都降级 rpc。
+**影响面**：v2.10.3 + split / tab 模式 **100% 命中**（rpc 兜底不受影响：功能没丢，只是分屏一条路全废）。
+
+- `launcherSource()`：脚本**自备** `stripBom`（一行箭头函数，先剥 UTF-8 BOM 再 `JSON.parse`）。
+  「纯 ASCII + 单文件 + 不 import 本模块」的约定保持不变 —— 中文解释只写在 TS 源码里、数组之外，不进生成物
+- `tryRunInHerdr()`：`delivered` 失败分支改为**先读 `.pid` 再 `why("deliver", ...)`**（读文件在 `dropLauncher` 之前，
+  否则 pid 文件已被删），区分两种原因：
+  - 有 `.pid` → `20s 内没等到任务文本（launcher 起了 pid=xxx，pane 里的 pi 启动即崩 / 没建会话）`
+  - 没 `.pid` → `20s 内没等到任务文本，且 launcher 没写出 pid（pane 里 node 没跑起来 = 启动脚本自身报错）`
+
+  以前这里只设 `job.note`、没调 `why()`，日志永远显示「未记录原因（tryRunInHerdr 走了未知分支）」
+- 新增回归套件（5 条）：生成物**全部落在 ASCII**、含 `const stripBom =` 定义，并且**真跑一遍**
+  （把产物写到 tmp、payload 带 UTF-8 BOM、`spawnSync node <mjs> <json>`）断言退出码 0 且写出 `.pid` ——
+  这条用例**修复前必红**（ReferenceError → status≠0，已实测）
+
 ## 2.10.3
 
 **修复：配置文件带 BOM → 整份配置读不到 → 静默回落最严档，把自己锁死**

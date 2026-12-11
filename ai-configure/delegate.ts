@@ -2135,12 +2135,22 @@ function writePaneLauncher(tpl: Template, argv: string[], opt: RunOptions, tag: 
 	}
 }
 
-/** 启动脚本源码（纯 ASCII：不写路径、不拼命令行，只读 JSON 后 spawn） */
+/**
+ * 启动脚本源码（纯 ASCII：不写路径、不拼命令行，只读 JSON 后 spawn）
+ *
+ * ⚠️ 生成物是**独立文件**，跑在 extension 模块作用域之外：本模块 import 的任何东西
+ *    （例如 `./shared` 的 `stripBom`）它都看不见。v2.10.3 就是漏了这点 —— 生成物里
+ *    调 `stripBom` 但既没 import 也没定义 → pane 里 node 一启动就 `ReferenceError`
+ *    → pi 从未起来 → 20s 交付超时 → 分屏 100% 降级 rpc（issue #1）。
+ *    所以下面脚本必须**自带**它用到的每一个符号；中文解释只能写在数组外（生成物要保持纯 ASCII）。
+ */
 function launcherSource(): string {
 	return [
 		'import { readFileSync, writeFileSync } from "node:fs";',
 		'import { spawn } from "node:child_process";',
 		"const cfgPath = process.argv[2];",
+		// 自备 stripBom（不依赖本模块的 import；剥离 UTF-8 BOM 后再 JSON.parse）
+		'const stripBom = (s) => (s.charCodeAt(0) === 0xfeff ? s.slice(1) : s);',
 		'const cfg = JSON.parse(stripBom(readFileSync(cfgPath, "utf8")));',
 		'const child = spawn(cfg.node, cfg.args, { stdio: "inherit", env: { ...process.env, ...cfg.env } });',
 		// 把 worker（pi）自己的 pid 落盘：主进程靠它探活/查子进程（健康灯要）
@@ -3376,6 +3386,20 @@ async function tryRunInHerdr(
 		stage = "deliver";
 		const delivered = await waitTaskDelivered(opt.sessionDir, opt.names.id, task, existedBefore);
 		if (!delivered) {
+			// 为什么没等到？先看 launcher 有没有把 worker 的 pid 落盘（.pid 是 launcher 自己写的）。
+			// ⚠️ 必须在 dropLauncher 之前读 —— 它会把这个 .pid 删掉。
+			let pid = "";
+			try {
+				pid = script ? readFileSync(launcherPidPath(script), "utf8").trim() : "";
+			} catch {
+				/* 文件不存在本身就是判据 */
+			}
+			why(
+				"deliver",
+				pid
+					? `20s 内没等到任务文本（launcher 起了 pid=${pid}，pane 里的 pi 启动即崩 / 没建会话）`
+					: "20s 内没等到任务文本，且 launcher 没写出 pid（pane 里 node 没跑起来 = 启动脚本自身报错）",
+			);
 			releaseHerdrSlot(slot, true);
 			dropLauncher(script);
 			job.paneId = undefined;
