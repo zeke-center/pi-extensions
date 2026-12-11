@@ -1803,13 +1803,14 @@ function dropLauncher(script: string | undefined): void {
 	}
 }
 
-/** 会话 jsonl 里第一条 user 消息的正文（= 派活时塞进去的任务文本；没有就 undefined） */
-function firstUserTextIn(file: string | undefined): string | undefined {
+/** 会话 jsonl 里第一条 user 消息的正文（= 派活时塞进去的任务文本；没有就 undefined）
+ *  这里 export 只为让 unit 套件能调到（它靠 esbuild 打包 + 追加断言，未使用的函数会被 tree-shake 掉）*/
+export function firstUserTextIn(file: string | undefined): string | undefined {
 	return userTextIn(file, "first");
 }
 
-/** 会话 jsonl 里最后一条 user 消息的正文（resume 时新任务追加在末尾） */
-function lastUserTextIn(file: string | undefined): string | undefined {
+/** 会话 jsonl 里最后一条 user 消息的正文（resume 时新任务追加在末尾；仅存供 unit 套件校验） */
+export function lastUserTextIn(file: string | undefined): string | undefined {
 	return userTextIn(file, "last");
 }
 
@@ -1839,27 +1840,66 @@ function userTextIn(file: string | undefined, which: "first" | "last"): string |
 	return undefined;
 }
 
+/** 会话 jsonl 里所有**有正文**的 user 消息（空正文的工具结果式记录不计入，否则条数会被冲乱） */
+function userTextsIn(file: string | undefined): string[] {
+	if (!file) return [];
+	let lines: string[];
+	try {
+		lines = readFileSync(file, "utf8").split(/\r?\n/);
+	} catch {
+		return [];
+	}
+	const out: string[] = [];
+	for (const s of lines) {
+		const t = s.trim();
+		if (!t) continue;
+		let o: Record<string, unknown>;
+		try {
+			o = JSON.parse(t) as Record<string, unknown>;
+		} catch {
+			continue;
+		}
+		if (o.type !== "message") continue;
+		const m = (o.message ?? {}) as Record<string, unknown>;
+		if (m.role !== "user") continue;
+		const text = extractText(m.content);
+		if (text) out.push(text);
+	}
+	return out;
+}
+
+type DeliverCheck =
+	| { ok: true }
+	| { ok: false; kind: "mismatch"; got: string }
+	| { ok: false; kind: "timeout" };
+
 /**
- * 等 worker 会话里出现「任务文本」。
- *   相等    → 送到了
- *   不相等  → 任务被吃掉（立即 false，不用等满 20s）
- *   文件没出现 / 一直等不到 → 超时 false
- * resume（启动前文件已存在）看**最后一条** user 消息，否则看**第一条**。
+ * 等 worker 会话里出现**本次**任务文本。
+ * 判据：**启动之后多出来的那条**（`texts.length > baseline`）才比对 —— 不能拿「最后一条」直接比：
+ *   续跑时会话文件已存在，最后一条还是上一轮的任务，比了必然不等 → 秒判降级（issue #2，v2.10.4 的事故）。
+ * 相等 → ok；有新消息但不等 → mismatch（立即返回，不白等 20s）；一直没有新消息 → 超时 timeout。
+ * `resumed` 只保留给调用方读代码用，判据完全由 `baseline` 表达。
  */
 async function waitTaskDelivered(
 	sessionDir: string,
 	sessionId: string,
 	task: string,
 	resumed: boolean,
-	timeoutMs = TASK_DELIVER_TIMEOUT_MS,
-): Promise<boolean> {
+	opts: { baseline?: number; timeoutMs?: number } = {},
+): Promise<DeliverCheck> {
+	void resumed;
 	const want = String(task ?? "").trim();
+	const baseline = opts.baseline ?? 0;
+	const timeoutMs = opts.timeoutMs ?? TASK_DELIVER_TIMEOUT_MS;
 	const started = Date.now();
 	while (true) {
-		const file = findSessionFileIn(sessionDir, sessionId);
-		const got = resumed ? lastUserTextIn(file) : firstUserTextIn(file);
-		if (got !== undefined) return String(got).trim() === want;
-		if (Date.now() - started > timeoutMs) return false;
+		const texts = userTextsIn(findSessionFileIn(sessionDir, sessionId));
+		if (texts.length > baseline) {
+			const got = (texts[texts.length - 1] ?? "").trim();
+			if (got === want) return { ok: true };
+			return { ok: false, kind: "mismatch", got };
+		}
+		if (Date.now() - started > timeoutMs) return { ok: false, kind: "timeout" };
 		// 这里用**不 unref** 的定时器：正在等一个真实 I/O 结果，不能因为“没别的事干”
 		// 就把进程提前送走（那会变成「任务送没送到」永远没有结论）。
 		await new Promise((r) => setTimeout(r, 500));
@@ -3326,8 +3366,12 @@ async function tryRunInHerdr(
 
 		// 交互式参数：去掉 --mode rpc / -p --mode json，其余白名单照旧；末尾加任务文本
 		const interactive = stripHeadlessArgs(argv).concat(task);
-		// resume 时会话文件已经存在：那时「第一条 user 消息」是上一次的任务，改看最后一条
-		const existedBefore = findSessionFileIn(opt.sessionDir, opt.names.id) !== undefined;
+		// resume 时会话文件已经存在、里面已有上一轮的 user 消息 —— 记下**启动前**的条数（baseline），
+		// 之后只有「比它多出来」的那条才算本次任务（见 waitTaskDelivered）。
+		// ⚠️ 必须在 writePaneLauncher / paneRun 之前取。
+		const sessionFileBefore = findSessionFileIn(opt.sessionDir, opt.names.id);
+		const existedBefore = sessionFileBefore !== undefined;
+		const baseline = userTextsIn(sessionFileBefore).length;
 		stage = "launch";
 		script = writePaneLauncher(tpl, interactive, opt, `${opt.names.id}-${slot.index}`);
 		if (!script || !paneRun(slot.paneId, paneLaunchCommand(script))) {
@@ -3384,22 +3428,29 @@ async function tryRunInHerdr(
 		// 编码事故过的链「不报错、只空跑」，所以必须拿会话文件反查第一条 user 消息。
 		// 不相等 / 超时 / 文件没出现 → **立刻关 pane + 降级 rpc 重跑**（宁可没见过过程，也不许 worker 收到空任务）。
 		stage = "deliver";
-		const delivered = await waitTaskDelivered(opt.sessionDir, opt.names.id, task, existedBefore);
+		const deliverCheck = await waitTaskDelivered(opt.sessionDir, opt.names.id, task, existedBefore, { baseline });
+		const delivered = deliverCheck.ok;
 		if (!delivered) {
-			// 为什么没等到？先看 launcher 有没有把 worker 的 pid 落盘（.pid 是 launcher 自己写的）。
-			// ⚠️ 必须在 dropLauncher 之前读 —— 它会把这个 .pid 删掉。
-			let pid = "";
-			try {
-				pid = script ? readFileSync(launcherPidPath(script), "utf8").trim() : "";
-			} catch {
-				/* 文件不存在本身就是判据 */
+			// 两种失败必须分开说，否则排查只能靠翻 herdr 服务端日志：
+			//   mismatch = pane 起来了、worker 也起来了，但收到的是**别的**文本（任务被吃掉 / 被替换）
+			//   timeout  = 一直没等到新 user 消息；再按 launcher 有没有写出 .pid 细分
+			if (deliverCheck.kind === "mismatch") {
+				why("deliver", `worker 收到的不是本次任务：实际=${oneLine(deliverCheck.got, 120)}`);
+			} else {
+				// ⚠️ 必须在 dropLauncher 之前读 —— 它会把这个 .pid 删掉。
+				let pid = "";
+				try {
+					pid = script ? readFileSync(launcherPidPath(script), "utf8").trim() : "";
+				} catch {
+					/* 文件不存在本身就是判据 */
+				}
+				why(
+					"deliver",
+					pid
+						? `20s 内没等到任务文本（launcher 起了 pid=${pid}，pane 里的 pi 启动即崩 / 没建会话）`
+						: "20s 内没等到任务文本，且 launcher 没写出 pid（pane 里 node 没跑起来 = 启动脚本自身报错）",
+				);
 			}
-			why(
-				"deliver",
-				pid
-					? `20s 内没等到任务文本（launcher 起了 pid=${pid}，pane 里的 pi 启动即崩 / 没建会话）`
-					: "20s 内没等到任务文本，且 launcher 没写出 pid（pane 里 node 没跑起来 = 启动脚本自身报错）",
-			);
 			releaseHerdrSlot(slot, true);
 			dropLauncher(script);
 			job.paneId = undefined;

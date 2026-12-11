@@ -2,6 +2,25 @@
 
 格式要求：每个版本用 `## x.y.z` 开头（pi 靠它解析，用于更新后显示「Extension Updates」）。
 
+## 2.10.5
+
+**修复：续跑（resume）分屏 100% 降级成 rpc（issue #2）**
+
+根因：`waitTaskDelivered()` 判「任务送到没」时直接拿**最后一条** user 消息跟本次任务比。续跑时会话文件**本来就存在**，
+启动瞬间最后一条还是**上一轮**的任务 → 必然 ≠ 本次任务 → 立即判失败（2~3 秒就关 pane 降级 rpc，不是 20s 超时）。
+附带 bug：`userTextIn()` 用 `extractText()` 但**不跳过空正文** —— 会话里若有「工具结果式」的空 user 记录，
+`got` 会是 `""` 而不是 `undefined`，同样触发秒判。
+
+**影响面**：v2.10.3 / v2.10.4 + split / tab + **续跑 100% 命中**（新派不受影响：首条就是本次任务；rpc 兜底不受影响：功能没丢，只是分屏全废）。
+
+- 新增 `userTextsIn()`：列出会话里所有**有正文**的 user 消息（空正文记录不计入，否则条数会被冲乱）
+- `waitTaskDelivered()` 改用 **baseline 判据**：只比对「启动之后**新多出来**的那条」，而不是「最后一条」
+  —— 调用方在 `writePaneLauncher` / `paneRun` **之前**记下 `baseline`（启动前的 user 消息条数）
+- 返回值改成结构化 `DeliverCheck`：`mismatch`（有新消息但不是本次任务 → 立即返回）与 `timeout`（一直没新消息）分开，
+  `why("deliver", ...)` 两种原因分别出文案（以前只能靠翻 herdr 服务端日志）
+- 单元测试覆盖续跑场景（5 条）：还没有新消息必须**真等满**超时才 timeout（不能秒判 mismatch）、本次任务追加在末尾 → ok、
+  追加别的文本 → mismatch 且带回实际文本、`userTextsIn()` 跳过空正文、新派（文件不存在）不回归
+
 ## 2.10.4
 
 **修复：v2.10.3 分屏（split / tab）100% 降级成 rpc（issue #1）**

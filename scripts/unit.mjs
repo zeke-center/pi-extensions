@@ -9,7 +9,7 @@
  * 用法：node scripts/unit.mjs
  */
 import { execFileSync, execSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -704,9 +704,36 @@ allOk =
 			'const dfile = join(ddir, "20260101-000000-1_sid-v1.jsonl");',
 			'writeFileSync(dfile, [JSON.stringify({ type: "message", message: { role: "user", content: "任务原文\\n第二行" } }), JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "好" }] } })].join("\\n") + "\\n", "utf8");',
 			'ok("送达判定：第一条 user 消息读得出来", firstUserTextIn(dfile) === "任务原文\\n第二行");',
-			'ok("送达判定：相等 → true", (await waitTaskDelivered(ddir, "sid-v1", "任务原文\\n第二行", false, 2000)) === true);',
-			'ok("送达判定：任务被吃（只有碎片）→ false（不进降级循环）", (await waitTaskDelivered(ddir, "sid-v1", "test", false, 2000)) === false);',
-			'ok("送达判定：文件没出现 → 超时 false", (await waitTaskDelivered(ddir, "sid-none", "任务原文", false, 300)) === false);',
+			'ok("送达判定：相等 → ok", (await waitTaskDelivered(ddir, "sid-v1", "任务原文\\n第二行", false, { timeoutMs: 2000 })).ok === true);',
+			'ok("送达判定：任务被吃（只有碎片）→ mismatch（不进降级循环）", (await waitTaskDelivered(ddir, "sid-v1", "test", false, { timeoutMs: 2000 })).kind === "mismatch");',
+			'ok("送达判定：文件没出现 → timeout", (await waitTaskDelivered(ddir, "sid-none", "任务原文", false, { timeoutMs: 300 })).kind === "timeout");',
+			// ---- 续跑（issue #2）：会话文件启动前就存在，旧实现拿「最后一条」直接比 → 秒判 mismatch ----
+			'const lastUserLine = JSON.stringify({ type: "message", message: { role: "user", content: "任务原文\\n第二行" } });',
+			'// 1) 续跑 + 还没有新消息 → 必须等满超时才算 timeout（不能秒判 mismatch）',
+			'const t0 = Date.now();',
+			'const resume1 = await waitTaskDelivered(ddir, "sid-v1", "续跑的新任务", true, { baseline: 1, timeoutMs: 600 });',
+			'const resume1ms = Date.now() - t0;',
+			'ok("续跑：还没有新消息 → timeout（不是 mismatch）", resume1.kind === "timeout");',
+			'ok(`续跑：真等满了超时（${resume1ms}ms ≥ 550ms，没秒判降级）`, resume1ms >= 550);',
+			// 2) 续跑 + 本次任务追加在末尾 → ok（baseline 用启动前的条数）',
+			'appendFileSync(dfile, JSON.stringify({ type: "message", message: { role: "user", content: "续跑的新任务" } }) + "\\n", "utf8");',
+			'ok("续跑：新任务追加在末尾 → ok", (await waitTaskDelivered(ddir, "sid-v1", "续跑的新任务", true, { baseline: 1, timeoutMs: 2000 })).ok === true);',
+			// 3) 续跑 + 追加的是别的文本 → mismatch 且带回实际收到的文本',
+			'appendFileSync(dfile, JSON.stringify({ type: "message", message: { role: "user", content: "别的文本" } }) + "\\n", "utf8");',
+			'const resume3 = await waitTaskDelivered(ddir, "sid-v1", "续跑的新任务", true, { baseline: 2, timeoutMs: 2000 });',
+			'ok("续跑：追加的是别的文本 → mismatch", resume3.kind === "mismatch" && resume3.got === "别的文本");',
+			// 4) userTextsIn() 跳过空正文（工具结果式的空 user 记录不计数）',
+			'const n4before = userTextsIn(dfile).length;',
+			'appendFileSync(dfile, JSON.stringify({ type: "message", message: { role: "user", content: [] } }) + "\\n", "utf8");',
+			'ok("userTextsIn：空正文的 user 记录不计入条数", userTextsIn(dfile).length === n4before);',
+			// 5) 新派不回归：文件不存在时 baseline=0，第一条出现即 ok',
+			'const freshDir = join(tmpdir(), "sa-unit-sess-fresh");',
+			'rmSync(freshDir, { recursive: true, force: true });',
+			'mkdirSync(freshDir, { recursive: true });',
+			'const freshFile = join(freshDir, "20260101-000000-1_sid-fresh.jsonl");',
+			'const freshBaseline = userTextsIn(findSessionFileIn(freshDir, "sid-fresh")).length;',
+			'writeFileSync(freshFile, lastUserLine + "\\n", "utf8");',
+			'ok("新派：文件不存在时 baseline=0，第一条出现即 ok", freshBaseline === 0 && (await waitTaskDelivered(freshDir, "sid-fresh", "任务原文\\n第二行", false, { baseline: freshBaseline, timeoutMs: 2000 })).ok === true);',
 			'ok("回壳判定：PowerShell 提示符 = 跑完了", paneAtShell("PS F:\\\\AI\\\\My_Center> ") === true);',
 			'ok("回壳判定：pi 正在画界面 = 没跑完", paneAtShell("⠋ thinking... 正在改 delegate.ts") === false);',
 			'ok("回壳判定：空屏 = 没跑完", paneAtShell("") === false);',
