@@ -979,6 +979,93 @@ allOk =
 		{ TPROJ: proj, PI_CODING_AGENT_DIR: join(tmp, "agent-turns") },
 	) && allOk;
 
+// ---------- 套件 1.9：agent_status 参与完成判定（issue #3）----------
+// issue #3：worker 已答完（屏幕上就是答案），但回执既没写 `<result>`、也没写「状态: 完成 / 结论:」
+// → 两条完成信号都不命中 → 要么干等到超时，要么被看门狗判 stalled 再从头重跑一遍。
+// 修法：herdr 的 `agent_status`（idle/working/done）当**第三道**完成信号，但必须三道闸全满足：
+//   ① 任务送达过 ② **本次**新增了 assistant 正文（不能拿「text 非空」当，否则 resume 会把上一轮答案当本轮）
+//   ③ idle/done 连续 AGENT_IDLE_SETTLE_MS。只做③不做② = issue #2 修过的同一类错误（洞 1）。
+// 另外：stalled 之前要再核一次 agent 状态（洞 2），否则已干完的任务会被从头重跑。
+bundle("delegate.ts", "delegate-agent-status.mjs");
+allOk =
+	runSuite(
+		"delegate：agent_status 参与完成判定（issue #3）",
+		join(tmp, "delegate-agent-status.mjs"),
+		[
+			'const asKeepAlive = setInterval(() => {}, 50);',
+			'const asNL = String.fromCharCode(10);',
+			'const asDir = join(tmpdir(), "agent-status-sess-" + Math.random().toString(36).slice(2, 8));',
+			'mkdirSync(asDir, { recursive: true });',
+			'const asFile = (sid) => join(asDir, "20260101-000000-1_" + sid + ".jsonl");',
+			'const asBody = (i) => "第" + i + "轮正文：调查完了，结论写在下面" + asNL + "（没写 <result>，也没有 状态/结论 这类回执行）";',
+			'const asAsst = (i) => JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: asBody(i) }] } }) + asNL;',
+			'const asPush = (f, s) => writeFileSync(f, readFileSync(f, "utf8") + s, "utf8");',
+			'ok("常量：AGENT_IDLE_SETTLE_MS = 1500", AGENT_IDLE_SETTLE_MS === 1500);',
+			// ---- ③ agent_status=idle → done（三道闸全满足）----
+			'writeFileSync(asFile("sid-idle"), "", "utf8");',
+			'let idlePushed = 0;',
+			'const asIdle = await waitPaneDone({ index: 1, paneId: "w9:pai", where: "main" }, asDir, "sid-idle", 20000, undefined, true, { read: () => { if (idlePushed === 0) { idlePushed = 1; asPush(asFile("sid-idle"), asAsst(1)); } return { ok: true, text: "π 输入框" }; }, alive: () => true, agentStatus: () => "idle", sampleMs: 20, receiptStableMs: 999999 });',
+			'ok("agent_status=idle + 本次有正文 → outcome=done（不再超时/不再判卡死）", asIdle.outcome === "done");',
+			'ok("idle 判完成 → 带出本次正文（卡片不空）", /调查完了/.test(asIdle.text));',
+			'ok("idle 判完成 → stallLog 留痕（可排查是哪个信号判的）", asIdle.stallLog.some((s) => s.includes("[agent]") && s.includes("判完成")));',
+			// ---- ③ agent_status=done → done ----
+			'writeFileSync(asFile("sid-done"), "", "utf8");',
+			'let donePushed = 0;',
+			'const asDone = await waitPaneDone({ index: 1, paneId: "w9:pad", where: "main" }, asDir, "sid-done", 20000, undefined, true, { read: () => { if (donePushed === 0) { donePushed = 1; asPush(asFile("sid-done"), asAsst(1)); } return { ok: true, text: "π 输入框" }; }, alive: () => true, agentStatus: () => "done", sampleMs: 20, receiptStableMs: 999999 });',
+			'ok("agent_status=done + 本次有正文 → outcome=done", asDone.outcome === "done");',
+			// ---- working → 不判 ----
+			'writeFileSync(asFile("sid-work"), "", "utf8");',
+			'let workPushed = 0;',
+			'const asWork = await waitPaneDone({ index: 1, paneId: "w9:paw", where: "main" }, asDir, "sid-work", 400, undefined, true, { read: () => { if (workPushed === 0) { workPushed = 1; asPush(asFile("sid-work"), asAsst(1)); } return { ok: true, text: "π 输入框" }; }, alive: () => true, agentStatus: () => "working", sampleMs: 20, receiptStableMs: 999999 });',
+			'ok("agent_status=working → 不判完成（仍 timeout）", asWork.outcome === "timeout");',
+			// ---- 闸②：idle 但本次没有新增正文 → 不判 ----
+			'writeFileSync(asFile("sid-nobody"), "", "utf8");',
+			'const asNoBody = await waitPaneDone({ index: 1, paneId: "w9:pan", where: "main" }, asDir, "sid-nobody", 300, undefined, true, { read: () => ({ ok: true, text: "π 输入框" }), alive: () => true, agentStatus: () => "idle", sampleMs: 20, receiptStableMs: 999999 });',
+			'ok("闸②：idle 但本次没新增 assistant 正文 → 不判 done", asNoBody.outcome === "timeout");',
+			// ---- 洞 1：resume（会话里本来就有旧正文）+ idle → 不许判 done ----
+			'writeFileSync(asFile("sid-resume"), asAsst(1) + asAsst(2), "utf8");',
+			'const asResume = await waitPaneDone({ index: 1, paneId: "w9:par", where: "main" }, asDir, "sid-resume", 400, undefined, true, { read: () => ({ ok: true, text: "π 输入框" }), alive: () => true, agentStatus: () => "idle", sampleMs: 20, receiptStableMs: 999999 });',
+			'ok("洞 1：resume 会话里已有旧正文 + idle → 不判 done（不能把上一轮答案当本轮）", asResume.outcome !== "done");',
+			'ok("洞 1：那轮 text 确实非空（所以靠「text 非空」当闸② 必错）", asResume.text.length > 0 && asResume.outcome === "timeout");',
+			// ---- 闸③：idle↔working 抖动 → 不判 ----
+			'writeFileSync(asFile("sid-jit"), "", "utf8");',
+			'let jitN = 0;',
+			'let jitPushed = 0;',
+			'const asJit = await waitPaneDone({ index: 1, paneId: "w9:paj", where: "main" }, asDir, "sid-jit", 600, undefined, true, { read: () => { if (jitPushed === 0) { jitPushed = 1; asPush(asFile("sid-jit"), asAsst(1)); } return { ok: true, text: "π 输入框" }; }, alive: () => true, agentStatus: () => { jitN += 1; return jitN % 2 === 0 ? "idle" : "working"; }, sampleMs: 20, receiptStableMs: 999999 });',
+			'ok("闸③：idle↔working 抖动（撑不满稳定窗口）→ 不判 done", asJit.outcome === "timeout");',
+			// ---- agentStatus 缺失 → 原逻辑不崩 + 那条日志 ----
+			'writeFileSync(asFile("sid-noag"), "", "utf8");',
+			'let noagPushed = 0;',
+			'const asNoAg = await waitPaneDone({ index: 1, paneId: "w9:pag", where: "main" }, asDir, "sid-noag", 300, undefined, true, { read: () => { if (noagPushed === 0) { noagPushed = 1; asPush(asFile("sid-noag"), asAsst(1)); } return { ok: true, text: "π 输入框" }; }, alive: () => true, sampleMs: 20, receiptStableMs: 999999 });',
+			'ok("agentStatus 缺失：不崩、不判 done（原逻辑不变）", asNoAg.outcome === "timeout");',
+			'ok("agentStatus 缺失：stallLog 留一条「拿不到 agent_status」", asNoAg.stallLog.filter((s) => s.includes("拿不到 herdr 的 agent_status")).length === 1);',
+			'ok("agentStatus 缺失：也明说完成判定仍只认 <result>/回执", asNoAg.stallLog.some((s) => s.includes("仍只认 <result>") ));',
+			// ---- 看门狗指纹：读成功/失败交替 + 屏幕静止 → 仍要能判 stalled ----
+			'writeFileSync(asFile("sid-flap"), asAsst(1), "utf8");',
+			'let flapN = 0;',
+			'const asFlap = await waitPaneDone({ index: 1, paneId: "w9:paf", where: "main" }, asDir, "sid-flap", 3000, undefined, true, { read: () => { flapN += 1; return flapN % 2 === 0 ? { ok: false, text: "" } : { ok: true, text: "π 输入框" }; }, alive: () => true, agentStatus: () => "working", sampleMs: 10, stallIdleMs: 60 });',
+			'ok("指纹：读成功/失败交替 + 屏幕静止 → 仍判 stalled（修复前 read.ok 抖动永远刷新 lastChangeAt）", asFlap.outcome === "stalled");',
+			// ---- 洞 2：stalled + idle + 本次有正文 → done，不重跑 ----
+			'writeFileSync(asFile("sid-stall"), "", "utf8");',
+			'let stallN = 0;',
+			'const asStall = await waitPaneDone({ index: 1, paneId: "w9:pas", where: "main" }, asDir, "sid-stall", 5000, undefined, true, { read: () => { stallN += 1; if (stallN === 2) asPush(asFile("sid-stall"), asAsst(1)); return { ok: true, text: "π 输入框" }; }, alive: () => true, agentStatus: () => "idle", sampleMs: 10, stallIdleMs: 60 });',
+			'ok("洞 2：屏幕静止到看门狗阈值 + idle + 本次有正文 → outcome=done（不再 stalled 重跑）", asStall.outcome === "done");',
+			'ok("洞 2：stallLog 说明是按完成收的（不是卡死）", asStall.stallLog.some((s) => s.includes("按完成收（不重跑）")));',
+			// ---- 投递窗口：从没试过（attempts=0）不该被 10 分钟窗口当老卡 ----
+			'const asMkT = (o) => ({ id: "g", key: "k", name: "n", task: "t", sessionId: "s", startedAt: Date.now(), status: "done", finishedAt: Date.now(), ...o });',
+			'const asNow = Date.now();',
+			'const asMin = 60 * 1000;',
+			'ok("投递窗口：NEVER_ATTEMPTED_WINDOW_MS = 2 小时", NEVER_ATTEMPTED_WINDOW_MS === 2 * 60 * 60 * 1000);',
+			'ok("投递窗口：attempts=0 + 15 分钟前 → 仍可投", deliverSkipReason(asMkT({ attempts: 0, finishedAt: asNow - 15 * asMin }), asNow) === undefined);',
+			'ok("投递窗口：attempts=0 + 30 分钟前 → 仍可投", deliverSkipReason(asMkT({ attempts: 0, finishedAt: asNow - 30 * asMin }), asNow) === undefined);',
+			'ok("投递窗口：attempts=0 + 3 小时前 → old（别 reload 一遍投一遍）", deliverSkipReason(asMkT({ attempts: 0, finishedAt: asNow - 180 * asMin }), asNow) === "old");',
+			'ok("投递窗口：attempts>0 + 15 分钟前 → old（投过的仍走原 10 分钟窗口）", deliverSkipReason(asMkT({ attempts: 1, finishedAt: asNow - 15 * asMin }), asNow) === "old");',
+			'ok("投递窗口：attempts=0 但没了 finishedAt → 用 startedAt 判（与 bg-store 一致）", deliverSkipReason(asMkT({ attempts: 0, finishedAt: undefined, startedAt: asNow - 15 * asMin }), asNow) === undefined);',
+			'clearInterval(asKeepAlive);',
+		],
+		{ TPROJ: proj, PI_CODING_AGENT_DIR: join(tmp, "agent-agent-status") },
+	) && allOk;
+
 // ---------- 套件 1.7：保留 pane 的处置（停 / 列出 / 关闭 / 回收 / TTL）----------
 // 踩过的真 bug：子助理停下来后**关不掉 pane** ——
 //   ① 「已停」是假的：只发一次 ctrl+c，而 pi 里第一次 ctrl+c 只清输入框，进程没退；
@@ -1212,7 +1299,8 @@ allOk =
 			'const w = (t) => writeFileSync(join(bgDir, t.id + ".json"), JSON.stringify(t), "utf8");',
 			'const ids = () => readdirSync(bgDir).filter((f) => f.endsWith(".json")).sort().join(",");',
 			'w(mk({ id: "a-recent-5m", finishedAt: t0 - 5 * MIN, resultText: "新鲜结果" }));',
-			'w(mk({ id: "b-old-15m", finishedAt: t0 - 15 * MIN, resultText: "老结果" }));',
+			'// v2.10.6：attempts=0 且 2 小时内 → 照样投（「从没试过」不等于老卡）；这里改用 3 小时前的老卡测「太老不投」',
+			'w(mk({ id: "b-old-3h", finishedAt: t0 - 180 * MIN, resultText: "老结果" }));',
 			'w(mk({ id: "c-tried-3", finishedAt: t0 - 1000, attempts: 3, resultText: "试够次数了" }));',
 			'const sent = [];',
 			'// 自证契约：空闲投递必然起一轮 → 投完 isIdle() 变 false。桩 ctx 必须模拟这一点',
@@ -1225,10 +1313,10 @@ allOk =
 			'ok("真机：3 条里只投了 1 条（就那条 5 分钟前的）", sent.length === 1);',
 			'ok("真机：投的确实是 5 分钟前那条", sent.length === 1 && sent[0].includes("新鲜结果"));',
 			'ok("真机：5 分钟前那条落盘 delivered:true", readBgTask("a-recent-5m").delivered === true);',
-			'ok("真机：15 分钟前那条没投（delivered 仍非 true）", readBgTask("b-old-15m").delivered !== true);',
+			'ok("真机：3 小时前那条没投（delivered 仍非 true）", readBgTask("b-old-3h").delivered !== true);',
 			'ok("真机：attempts=3 那条没投（delivered 仍非 true）", readBgTask("c-tried-3").delivered !== true);',
 			'ok("真机：被跳过的记录不被删（3 个 .json 一个不少）", ids() === before && ids().split(",").length === 3);',
-			'ok("真机：被跳过的记录 attempts 没被加（不算一次尝试）", readBgTask("b-old-15m").attempts === undefined && readBgTask("c-tried-3").attempts === 3);',
+			'ok("真机：被跳过的记录 attempts 没被加（不算一次尝试）", readBgTask("b-old-3h").attempts === undefined && readBgTask("c-tried-3").attempts === 3);',
 			'// 第二轮：投递必然失败 → 必须写 firstFailAt（缺了它「多久没发出去」永远算不出来）',
 			'apiRef = { sendUserMessage: async () => { throw new Error("主会话忙"); } };',
 			'w(mk({ id: "d-will-fail", finishedAt: Date.now() - MIN, resultText: "会失败" }));',
@@ -1241,11 +1329,11 @@ allOk =
 			'ok("真机：本轮没投老卡（sent 只有 1 条）", sent.length === 1);',
 			'// 手动 `/agents bg redeliver`：用户自己拍板要补 → 绕过「太老不自动投」的闸门（只免一次）',
 			'apiRef = { sendUserMessage: async (s) => { sent.push(s); idle = false; } };',
-			'forcedDeliver.add("b-old-15m");',
+			'forcedDeliver.add("b-old-3h");',
 			'idle = true;',
 			'await pollBgTasks();',
-			'ok("真机：手动 redeliver → 15 分钟前那条也能投", readBgTask("b-old-15m").delivered === true && sent.length === 2);',
-			'ok("真机：手动意图只免一次（forcedDeliver 已划掉）", !forcedDeliver.has("b-old-15m"));',
+			'ok("真机：手动 redeliver → 3 小时前的老卡也能投", readBgTask("b-old-3h").delivered === true && sent.length === 2);',
+			'ok("真机：手动意图只免一次（forcedDeliver 已划掉）", !forcedDeliver.has("b-old-3h"));',
 			'ok("真机：手动那一轮没顺带把 attempts=3 那条也投出去", readBgTask("c-tried-3").delivered !== true && sent.length === 2);',
 		],
 		{ PI_CODING_AGENT_DIR: join(tmp, "agent-autopoll") },
@@ -1750,6 +1838,26 @@ allOk =
 			'  let __badOk = true;',
 			'  try { formatHerdrDiagnostic({ term: null, panes: NaN, ok: null, reason: undefined }); } catch { __badOk = false; }',
 			'  ok("11b 脏值（null/NaN）也不抛", __badOk === true);',
+			'  // ---- ⑧ doctor 的 agent_status 可用行（issue #3）+ paneList 微缓存 ----',
+			'  const dlAg = formatHerdrDiagnostic({ panes: 1, ok: true, agentPanes: 2, agentStatusSeen: true }).join("\\n");',
+			'  ok("13 有 pane + 带 agent_status → doctor 说可用", dlAg.includes("herdr agent_status：可用") && dlAg.includes("参与完成判定"));',
+			'  const dlNoAg = formatHerdrDiagnostic({ panes: 1, ok: true, agentPanes: 2, agentStatusSeen: false }).join("\\n");',
+			'  ok("13b 有 pane 但都没有 agent_status → doctor 说不可用 + 只认 <result>/回执", dlNoAg.includes("不可用") && dlNoAg.includes("<result>/回执文字"));',
+			'  const dlNoPane = formatHerdrDiagnostic({ panes: 0, ok: false, agentPanes: 0 }).join("\\n");',
+			'  ok("13c 没有任何 pane → doctor 说无 pane 可采样", dlNoPane.includes("无 pane 可采样"));',
+			'  resetHerdrCache();',
+			'  let plCalls = 0;',
+			'  runJson = () => { plCalls += 1; return { result: { panes: [{ pane_id: "w1:p1", agent_status: "idle" }, { pane_id: "w1:p2" }] } }; };',
+			'  const pl1 = paneList({ labelFallback: false });',
+			'  const pl2 = paneList({ labelFallback: false });',
+			'  ok("14 agent_status 解进 PaneInfo（完成判定要用）", pl1.length === 2 && pl1[0].agentStatus === "idle" && pl1[1].agentStatus === undefined);',
+			'  ok("14b paneList 微缓存：200ms 内同 key 只拉一次 CLI（alive+agentStatus 不再两次 spawn）", plCalls === 1 && pl2.length === 2);',
+			'  resetHerdrCache();',
+			'  let plFail = 0;',
+			'  runJson = () => { plFail += 1; return undefined; };',
+			'  const plF1 = paneList({ labelFallback: false });',
+			'  const plF2 = paneList({ labelFallback: false });',
+			'  ok("14c 读失败不写缓存（每次都重新问 CLI，绝不把「读不到」缓存成「还在」）", plFail === 2 && plF1.length === 0 && plF2.length === 0);',
 			'} finally {',
 			'  runJson = __realRunJson;',
 			'  if (__env.TERM_PROGRAM === undefined) delete process.env.TERM_PROGRAM; else process.env.TERM_PROGRAM = __env.TERM_PROGRAM;',

@@ -24,7 +24,7 @@ const PLUGIN_VERSION = (() => {
 })();
 import { boardSnapshot, computeMcp } from "./board";
 import { loadTemplates, undeliveredBgCount } from "./delegate";
-import { formatHerdrDiagnostic, herdrStatus, readUiConfig, resolveUiMode, type HerdrDiagInput } from "./herdr";
+import { formatHerdrDiagnostic, herdrStatus, paneList, readUiConfig, resolveUiMode, type HerdrDiagInput } from "./herdr";
 import { healthReport } from "./health";
 import { liveJobs } from "./live";
 import { assistantSessionRoot, localCatalogPath, shadowRoot } from "./mcp-pool";
@@ -156,6 +156,15 @@ export function herdrDiagnosticLines(cwd: string): string[] {
 		actual,
 		...router,
 	};
+	// agent_status 能不能用：真去采样一次 pane list（失败就当「无 pane 可采样」，绝不让 doctor 崩）
+	try {
+		const list = paneList({ labelFallback: false });
+		input.agentPanes = list.length;
+		input.agentStatusSeen = list.some((p) => typeof p.agentStatus === "string" && p.agentStatus !== "");
+	} catch {
+		input.agentPanes = 0;
+		input.agentStatusSeen = false;
+	}
 	try {
 		return formatHerdrDiagnostic(input);
 	} catch {

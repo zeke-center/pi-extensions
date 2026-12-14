@@ -2,6 +2,61 @@
 
 格式要求：每个版本用 `## x.y.z` 开头（pi 靠它解析，用于更新后显示「Extension Updates」）。
 
+## 2.10.6
+
+**修复：分屏 worker 已答完却判不出完成（issue #3）**
+
+根因（三条缺陷 + 两个被 issue 漏掉的洞）：
+
+1. **完成信号只认两种交卡格式** —— `waitPaneDone()` 只认 `</result>` 和 `paneHasReceiptText()`
+   （`状态: 完成` / 行首 `结论:`）。worker 直接给答案、没按格式回执 → 永远等不到完成信号：
+   要么干等到超时，要么被看门狗当卡死。
+2. **`agent_status` 解析出来了却没人用** —— `herdr.ts` 早把 `agent_status` 解析进 `PaneInfo.agentStatus`，
+   但 `delegate.ts` 全文 0 处引用。
+3. **看门狗指纹含 `read.ok`，永不触发** —— 指纹是 `read.ok + 屏幕 + 会话正文`，
+   `herdr pane read` 失败/成功交替（pane 忙、herdr 抽风）会把「最后一次变化」无限刷新 →
+   永远攒不满 `PANE_IDLE_MS` → 卡死看门狗形同虚设。
+
+两个**issue 没覆盖的真 bug**（本次一并修）：
+
+- **洞 1（resume baseline）**：新完成信号不能拿「`text` 非空」当「本次有正文」。resume 时会话里
+  本来就有**上一轮**的正文，`text` 恒非空 → 会把上一轮的答案当本轮结果回投（issue #2 修过的同一类错误）。
+  现在闸②**必须**用「启动前的 assistant 轮数基线」比较：第一次读到会话文件时记 `assistantBase`，
+  只有 `countAssistantTurns(file) > assistantBase` 才算本次新增。
+- **洞 2（stalled 会把已完成的任务从头重跑）**：以前 stalled 分支直接「收 pane + 降级 rpc 重跑同一任务」，
+  注释还写着「会话文件里也没有可用的正文」—— 但 `isPaneStalled()` 只看屏幕，从没验证过这句话。
+  结果：worker 写完正文（格式不命中回执，正是本 issue）+ 屏幕静止 90s → 判 stalled → **从头再跑一遍**
+  （可能已用 48/60 轮）。现在判 stalled 之前先核 agent 状态：idle + 本次已有正文 → 按完成收，不重跑。
+
+改动：
+
+- 新增 `AGENT_IDLE_SETTLE_MS = 1500`：`waitPaneDone()` 加**第三道完成信号**，三道闸取 AND ——
+  ① 任务送达过（`delivered`）② **本次**新增 assistant 正文（见洞 1 的 baseline）③ `agent_status` 为
+  `idle`/`done` 且连续保持 `AGENT_IDLE_SETTLE_MS`（中途抖回 `working` → 窗口重算）。
+  拿不到 `agent_status`（旧版 herdr）→ **完全不影响原逻辑**，只在 `stallLog` 留一条说明。
+- `PaneWaitOps` 加 `agentStatus?()` / `stallIdleMs?`；`realPaneWaitOps.agentStatus` 走 `paneList`，
+  看门狗阈值可注入（否则单测要真等 90s）。
+- 看门狗指纹改为「读失败时沿用**上一次成功读到的屏幕**」：读不到 ≠ 屏幕变了；
+  会话正文（`t`）变了**仍算活动**，不误杀正在产出的 worker。
+- stalled 分支前再核 agent 状态（洞 2），并在 `stallLog` 写明「按完成收（不重跑）」。
+- 投递窗口：新增 `NEVER_ATTEMPTED_WINDOW_MS`（2 小时）—— `autoDeliverSkipReason` 的 10 分钟窗口是从
+  `finishedAt` 算的，而 `attempts === 0` 意味着「一次都没试过」（主会话一直忙 / 扩展重载 / 被跳过），
+  这不是老卡，不该静默丢。投过一次（`attempts > 0`）之后仍走原 10 分钟窗口（避免 `/reload` 后重投旧卡）。
+  `bg-store.ts` 的 `AUTO_DELIVER_WINDOW_MS` 常量不动。
+- 可观测性：`pollBgTasks()` 里「主会话非空闲 → return」以前静默丢弃机会。现在模块级记账
+  （`bgBusySkipSnapshot()`：跳过时刻 / 待投条数 / 忙了多久）+ 每 30s 打一条 `deliver.wait` 事件日志。
+  **投递主流程未改**。
+- `herdr.paneList()` 加 200ms 微缓存（key 区分 `labelFallback`）：新完成信号会让每个采样周期多一次调用，
+  而 `alive()` + `agentStatus()` 要的是同一份 pane 列表。⚠️ **只在命令成功返回时写缓存** ——
+  把「读失败」缓存成「还在」比多一次 CLI 调用危险得多。`resetHerdrCache()` 一并清这两张表。
+- `/aidoctor` 增加一行 agent_status 可用性：有 pane 且至少一个带该字段 → 「可用（idle/working/done 参与完成判定）」；
+  有 pane 但都没有 → 「不可用 —— 完成判定只认 `<result>`/回执文字」；没有 pane → 「无 pane 可采样」。
+- 单元测试新增 22 条（新套件「agent_status 参与完成判定」）：idle/done → done、working 不判、
+  闸②（本次无新增正文不判）、resume 旧正文不判（洞 1）、idle↔working 抖动不判（闸③）、
+  agentStatus 缺失走原逻辑且日志说明、读成功/失败交替仍能判 stalled（看门狗指纹）、
+  stalled + idle + 有正文 → done 不重跑（洞 2）、投递窗口 5 条、paneList 缓存 3 条 + doctor 诊断 3 条。
+  其中「看门狗指纹」「洞 2」两条实测过**修复前红、修复后绿**。
+
 ## 2.10.5
 
 **修复：续跑（resume）分屏 100% 降级成 rpc（issue #2）**

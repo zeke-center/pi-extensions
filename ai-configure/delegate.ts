@@ -1168,6 +1168,15 @@ export const PANE_READ_FAIL_SLOW_AFTER = 3;
 export const PANE_SAMPLE_SLOW_MS = 2_000;
 
 /**
+ * herdr `agent_status` 要连续保持 idle/done 这么久才算「真干完了」。
+ *
+ * 为什么要个稳定窗口：交互式 pi 在「思考 → 输出 → 再思考」之间会短暂掉回 idle，
+ * 看到一次 idle 就判完 = 把半截正文当结果（issue #3 之前误判的另一面）。
+ * 1500ms ≈ 两个采样周期，足以盖住一次掉回 idle 的抖动，又不会让人白等。
+ */
+export const AGENT_IDLE_SETTLE_MS = 1_500;
+
+/**
  * 这一轮该隔多久采样（纯函数，便于单测）。
  * 连续读失败 >= `PANE_READ_FAIL_SLOW_AFTER` 次 → 降频到 `slowMs`；读到一次成功（readFails 归零）→ 回 `baseMs`。
  */
@@ -2984,6 +2993,10 @@ export interface PaneWaitOps {
 	 * 已经跑满的会话会立刻被砍（卡片上白写着「resume 能接着干」）。
 	 */
 	maxTurns?: number;
+	/** herdr 的 agent_status（idle/working/done）；拿不到就 undefined —— 不影响原判定 */
+	agentStatus?(paneId: string): string | undefined;
+	/** 看门狗静止阈值（默认 PANE_IDLE_MS；单测注入小值，否则要真等 90s） */
+	stallIdleMs?: number;
 	/**
 	 * 每轮采样完健康判定的回调（delegate 用它把灯写回面板小票）。
 	 * 只传事实，不传行为 —— 这里不做任何 UI 决定。
@@ -2994,20 +3007,26 @@ export interface PaneWaitOps {
 const realPaneWaitOps: PaneWaitOps = {
 	read: (paneId) => paneReadEx(paneId),
 	alive: (paneId) => paneList({ labelFallback: false }).some((p) => p.paneId === paneId),
+	// 有 herdr.ts 里的 200ms 微缓存，同一个采样周期里 alive() + agentStatus() 只拉一次 CLI
+	agentStatus: (paneId) => paneList({ labelFallback: false }).find((p) => p.paneId === paneId)?.agentStatus,
 	sendKeys: (paneId, keys) => paneSendKeys(paneId, keys),
 };
 
 /**
  * 等一个 pane 里的 pi 跑完（pane 没了 / 交了回执 / 到点 / **卡死**）。
  *
- * **完成信号只有两个**（别再拿「回到 shell 提示符」当信号，交互式 pi 答完不退出）：
+ * **完成信号有三道**（别再拿「回到 shell 提示符」当信号，交互式 pi 答完不退出）：
  *   ① 硬信号：会话正文里出现完整的 `</result>`
  *   ② 软信号：出现**回执正文**（`paneHasReceiptText`）且连续 `PANE_RECEIPT_STABLE_MS` 没变化
  *      —— 用来救「回执写全了、但忘了写 `<result>`」的活（以前这种必然超时 → 误判失败）
+ *   ③ herdr `agent_status`：`delivered` + **本次新增正文** + idle/done 连续 `AGENT_IDLE_SETTLE_MS`
+ *      （三条全满足才算；issue #3 的「已答完却判不出完成」）。拿不到 agent_status 就完全不影响原逻辑。
  *
  * 卡死看门狗（`outcome: "stalled"`）就是在这个循环里顺带做的：
  * 每轮已经读了一次屏幕，拿它和上一次比，记住「最后一次变化」的时刻；
  * 连续 `PANE_IDLE_MS` 没变化 → 返回 stalled，由调用方收 pane + 降级 rpc 重跑。
+ * ⚠️ 判 stalled 之前还会再用 agent_status 核一次：说 idle + 本次已有正文 → 按 done 收，**不重跑**
+ * （以前直接重跑，已干完的任务会被从头再跑一遍）。
  * 判定条件全在 `isPaneStalled()`（纯函数）里，这里只负责采集事实：
  *   pane 还活着吗 / 这次读成没读成 / 屏幕内容 / 任务送达过没有。
  */
@@ -3029,13 +3048,29 @@ export async function waitPaneDone(
 	const turnLimit = Number.isFinite(maxTurns) && maxTurns > 0 ? clampMaxTurns(maxTurns) : 0;
 	/** 轮数基线（第一次读到会话文件时定） + 提醒发过没（**只发一次**） */
 	let baseTurns: number | null = null;
+	/**
+	 * 闸②用的 assistant 轮数基线：第一次读到会话文件时记下当时已有多少条 assistant。
+	 * **不能**复用 `baseTurns`（那个只在 `maxTurns` 存在时才初始化），也不能用「`text` 非空」
+	 * 当「本次有正文」—— resume 时会话里本来就有上一轮的正文，`text` 恒非空，
+	 * 会把**上一轮的答案**当成本轮结果回投（issue #2 修过的同一类错误）。
+	 */
+	let assistantBase: number | null = null;
 	let turnWarned = false;
 	let text = "";
 	// ---- 卡死看门狗的账 ----
 	let lastSeen = ""; // 上一次看到的「屏幕 + 会话正文」指纹
 	let lastChangeAt = started; // 最后一次变化时刻（初始 = 开跑那一刻）
+	/** 上一次**成功**读到的屏幕（读失败时沿用，见下面指纹那段注释） */
+	let lastReadText = "";
 	const stallLog: string[] = [];
 	let lastReason = "";
+	// 看门狗静止阈值：生产 PANE_IDLE_MS；单测注入小值（否则要真等 90s）
+	const stallIdleMs = Number.isFinite(ops.stallIdleMs) ? Number(ops.stallIdleMs) : PANE_IDLE_MS;
+	// ---- herdr agent_status 的账（第三道完成信号 / stalled 前的复核）----
+	/** agent 连续处于 idle/done 的起点（条件一破就归零） */
+	let agentIdleSinceAt = 0;
+	/** 「拿不到 agent_status」只记一条日志，不刷屏 */
+	let agentMissingLogged = false;
 	// ---- 回执正文的稳定窗口账（和看门狗分开算：那只盯整屏，这里只盯「回执这段文字」）----
 	let receiptSrc = "";
 	let receiptSinceAt = 0;
@@ -3051,9 +3086,14 @@ export async function waitPaneDone(
 			const file = findSessionFileIn(sessionDir, sessionId);
 			const t = lastAssistantTextIn(file);
 			if (t) text = t;
+			// ---- 闸② 的基线：第一次**读到会话文件**时定下来，后面只算本次新增的 assistant 条数 ----
+			// （file 还找不到时不能定基：拿 0 当基会让 resume 的旧账立刻算成「本次新增」）
+			const turnsNow = file ? countAssistantTurns(file) : 0;
+			if (file && assistantBase === null) assistantBase = turnsNow;
+			/** 本次新增了 assistant 正文吗（闸② / stalled 复核都用它） */
+			const freshBody = assistantBase !== null && turnsNow > assistantBase;
 			// ---- 轮数上限：80% 催一次收尾 / 到顶就停（已产出的正文照样归档，卡片标 partial）----
 			if (turnLimit) {
-				const turnsNow = countAssistantTurns(file);
 				if (baseTurns === null) baseTurns = turnsNow; // 只算本次新增（resume 的旧账不算）
 				const used = Math.max(0, turnsNow - baseTurns);
 				const action = turnAction(used, turnLimit, turnWarned);
@@ -3076,7 +3116,10 @@ export async function waitPaneDone(
 			const alive = ops.alive(slot.paneId);
 
 			// 屏幕或会话正文只要变了 → 刷新「最后一次变化」
-			const seen = `${read.ok ? "1" : "0"}\u0000${read.text}\u0000${t}`;
+			// 读失败 = 读不到，**不是「屏幕变了」**。以前把 read.ok 拼进指纹，失败/成功交替会无限刷新
+			// lastChangeAt → 看门狗永远攒不满 PANE_IDLE_MS（issue #3）。所以失败时沿用上次成功读到的屏幕。
+			if (read.ok) lastReadText = read.text;
+			const seen = `${read.ok ? read.text : lastReadText}\u0000${t}`;
 			if (seen !== lastSeen) {
 				lastSeen = seen;
 				lastChangeAt = Date.now();
@@ -3107,6 +3150,35 @@ export async function waitPaneDone(
 				// pane 被关了：有正文就当跑完（可能用户手动关的），没正文算失败
 				return { outcome: text ? "done" : "failed", text, tail, stallLog };
 			}
+
+			// ---- ③ 第三道完成信号（issue #3：已答完却判不出完成）----
+			// 三道闸取 AND：① 任务送达过 ② **本次**新增了 assistant 正文 ③ herdr 说 agent_status
+			// 连续 AGENT_IDLE_SETTLE_MS 是 idle/done。拿不到 agent_status（旧版 herdr）→ 完全不影响原逻辑。
+			let agent: string | undefined;
+			try {
+				agent = ops.agentStatus?.(slot.paneId);
+			} catch {
+				agent = undefined; // 采不到就是采不到，不让它把整轮算成「读失败」
+			}
+			if (agent === undefined) {
+				agentIdleSinceAt = 0;
+				if (!agentMissingLogged) {
+					agentMissingLogged = true;
+					stallLog.push(
+						"[agent] 拿不到 herdr 的 agent_status（本版 herdr 可能不支持）—— 完成判定仍只认 <result>/回执文字",
+					);
+				}
+			} else if (agent === "idle" || agent === "done") {
+				if (!agentIdleSinceAt) agentIdleSinceAt = Date.now();
+				const settledMs = Date.now() - agentIdleSinceAt;
+				if (delivered && freshBody && settledMs >= AGENT_IDLE_SETTLE_MS) {
+					stallLog.push(`[agent] agent_status=${agent} 且本次已有正文 → 判完成`);
+					return { outcome: "done", text: text || tail, tail, stallLog };
+				}
+			} else {
+				agentIdleSinceAt = 0; // working / 其他值 → 抖动，窗口重算（闸③）
+			}
+
 			if (signal?.aborted) return { outcome: "failed", text, tail, stallLog };
 			if (Date.now() - started > timeoutMs) return { outcome: "timeout", text, tail, stallLog };
 
@@ -3140,9 +3212,18 @@ export async function waitPaneDone(
 			// ---- 卡死看门狗 ----
 			// 注意：read.ok === false / 空屏 / 有执行迹象 → isPaneStalled 都不杀，这里只把原因记进日志，
 			// 留着排查「为什么看门狗没动手」。（同一个原因只记一条，不刷屏）
-			const ctx = { alive, readable: read.ok, output: read.text };
+			const ctx = { alive, readable: read.ok, output: read.text, idleMs: stallIdleMs };
 			const stalled = isPaneStalled(lastChangeAt, Date.now(), delivered, ctx);
 			if (stalled) {
+				// 看门狗动手前再核一次：herdr 说 idle + 本次已有正文 → 它是干完了，不是卡死。
+				// 以前直接收 pane + 降级 rpc 重跑，已干完的任务会被从头再跑一遍（可能已用 48/60 轮）。
+				const agentIdle = agent === "idle" || agent === "done";
+				if (agentIdle && freshBody) {
+					stallLog.push(
+						`[看门狗] 屏幕 ${Math.round((Date.now() - lastChangeAt) / 1000)}s 无变化，但 agent_status=${agent} 且本次已有正文 → 按完成收（不重跑）`,
+					);
+					return { outcome: "done", text: text || tail, tail, stallLog };
+				}
 				stallLog.push(`[看门狗] pane ${slot.paneId} 连续 ${Math.round((Date.now() - lastChangeAt) / 1000)}s 无输出 → 判卡死`);
 				return { outcome: "stalled", text, tail, stallLog };
 			}
@@ -6264,6 +6345,15 @@ const DELIVER_BACKOFF_MAX_MS = 60 * 1000;
 const DELIVER_GIVEUP_MS = 10 * 60 * 1000;
 /** 「发了却没起一轮」这类失败单独给配额（默认 3 次、’14s 就用完，一次竞态就永久丢） */
 export const DELIVER_RETRY_MAX = 6;
+/**
+ * 「一次都没试过」的宽限窗口：`attempts === 0` 且结束时间在这段内 → 照样投。
+ *
+ * 为什么需要（issue #3）：`autoDeliverSkipReason` 的 10 分钟窗口是从 `finishedAt` 算的，
+ * 而 `attempts === 0` 意味着「一次都没试过」（主会话一直忙、扩展重载、投递被跳过）——
+ * 这不是「老卡」，是**还没投过的新卡**；拿 10 分钟就判 old 等于静默丢结果。
+ * 投过一次（attempts > 0）之后仍走原来的 10 分钟窗口（避免 `/reload` 后重投旧卡）。
+ */
+export const NEVER_ATTEMPTED_WINDOW_MS = 2 * 60 * 60 * 1000;
 /** 「发了却没生效」的报错特征（deliverBgTask 自证失败时抛的那句） */
 export const DELIVER_NOT_EFFECTIVE = "投递未生效";
 
@@ -6289,6 +6379,13 @@ function deliverRetryCap(msg: string | undefined): number {
  */
 export function deliverSkipReason(t: BgTaskFile, now: number = Date.now()): "old" | "attempts" | undefined {
 	const why = autoDeliverSkipReason(t, now);
+	if (why === "old") {
+		// 一次都没试过 = 还没投过的新卡（不是老卡）→ 给 2 小时宽限，别静默丢
+		// 参考时刻要与 bg-store 的 autoDeliverSkipReason 一致：finishedAt ?? startedAt ?? 0
+		const ref = t.finishedAt ?? t.startedAt ?? 0;
+		if ((t.attempts ?? 0) === 0 && Number(now) - Number(ref) <= NEVER_ATTEMPTED_WINDOW_MS) return undefined;
+		return why;
+	}
 	if (why !== "attempts") return why;
 	if (isDeliveryNotEffective(t.lastError) && (t.attempts ?? 0) < DELIVER_RETRY_MAX) return undefined;
 	return why;
@@ -6518,6 +6615,48 @@ async function deliverBgTask(t: BgTaskFile): Promise<void> {
 /** 同一张卡只记一次「为什么跳过」（否则每秒轮询刷爆日志） */
 const skipLoggedOnce = new Set<string>();
 
+/**
+ * 「主会话忙 → 本轮没投」的可观测账。
+ *
+ * 以前这条路径直接 `return`，静默丢掉机会：不投、没日志、面板上也看不出异常，
+ * 只能事后靠「怎么还没收到结果」才发现。这里只**记账 + 写一条事件日志**，不改投递主流程。
+ */
+export interface BgBusySkip {
+	/** 最后一次跳过的时刻 */
+	at: number;
+	/** 那一轮有几条本会话的待投卡片 */
+	pending: number;
+	/** 第一次开始跳过的时刻（主会话忙了多久） */
+	since: number;
+}
+let bgBusySkip: BgBusySkip | undefined;
+let bgBusySkipLoggedAt = 0;
+/** 最近一次「主会话非空闲 → 跳过投递」的事实（没发生过就 undefined） */
+export function bgBusySkipSnapshot(): BgBusySkip | undefined {
+	return bgBusySkip ? { ...bgBusySkip } : undefined;
+}
+
+/** 记一笔「主会话忙 → 这轮没投」（只采集不投递，失败也只影响日志） */
+function noteBgBusySkip(now: number): void {
+	let pending = 0;
+	try {
+		pending = listBgTasks().filter((t) => t.status !== "running" && !t.delivered && !t.undelivered && isOwnBgTask(t)).length;
+	} catch {
+		pending = 0;
+	}
+	const since = bgBusySkip?.since ?? now;
+	bgBusySkip = { at: now, pending, since };
+	// 每 30s 才记一条：每秒一次会把日志刷爆，但完全不记就永远不知道结果在排队
+	if (now - bgBusySkipLoggedAt >= 30_000) {
+		bgBusySkipLoggedAt = now;
+		try {
+			logEvent("deliver.wait", { why: "主会话非空闲", pending, busyMs: now - since });
+		} catch {
+			/* 埋点失败不影响轮询 */
+		}
+	}
+}
+
 async function pollBgTasks(): Promise<void> {
 	if (!apiRef) return;
 	// 停用态：一条也不投（小票保留，/ai-ext on 后 armBgTimer 会接着投）
@@ -6528,8 +6667,14 @@ async function pollBgTasks(): Promise<void> {
 	if (bgCtx) {
 		const g = guardCtx(bgCtx, (c) => c.isIdle() === true);
 		if (g.stale) bgCtx = undefined;
-		else if (g.ok && g.value === false) return;
+		else if (g.ok && g.value === false) {
+			// 主会话非空闲：本轮不认领。**不再静默丢弃** —— 记账 + 隔 30s 记一条事件日志
+			noteBgBusySkip(Date.now());
+			return;
+		}
 	}
+	// 主会话空闲（或 ctx 还没就绪）→ 之前那笔「在排队」的账可以清了
+	bgBusySkip = undefined;
 	const now = Date.now();
 	for (const t of listBgTasks()) {
 		if (t.status === "running" || t.delivered) continue;

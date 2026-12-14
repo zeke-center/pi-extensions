@@ -318,6 +318,9 @@ export function resetHerdrCache(): void {
 	statusCachedAt = 0;
 	brokenReason = "";
 	brokenAt = 0;
+	// pane 的几张表也一起清：单测 / 换环境后不该还看到上一轮的 pane
+	paneListCache.clear();
+	paneGetCache.clear();
 }
 
 /** 降级卡片备注的前缀：delegate 靠它认出「这是降级说明」，不让终态备注把它抹掉 */
@@ -345,6 +348,10 @@ export interface HerdrDiagInput {
 	ui?: string;
 	/** resolveUiMode 实际算出来的 */
 	actual?: string;
+	/** 采样到几个 pane（undefined = 没采样 / 取不到） */
+	agentPanes?: number;
+	/** 这些 pane 里至少一个带 agent_status 字段吗 */
+	agentStatusSeen?: boolean;
 	routerSource?: string;
 	routerBytes?: number;
 	routerFile?: string;
@@ -378,6 +385,12 @@ export function formatHerdrDiagnostic(input: HerdrDiagInput | undefined): string
 
 	const panes = num(d.panes);
 	const ok = typeof d.ok === "boolean" ? d.ok : undefined;
+	const agentPanes = num(d.agentPanes);
+	const agentLine = !agentPanes
+		? `- herdr agent_status：无 pane 可采样`
+		: d.agentStatusSeen === true
+			? `- herdr agent_status：可用（idle/working/done 参与完成判定）`
+			: `- herdr agent_status：不可用 —— 完成判定只认 <result>/回执文字`;
 	const mark = ok === undefined ? "" : ok ? "✓" : "✗";
 	const paneTxt = panes === undefined ? MISSING : `${mark ? `${mark} ` : ""}${panes} 个`;
 	const reason = str(d.reason, ok === true ? "(正常)" : MISSING);
@@ -390,6 +403,7 @@ export function formatHerdrDiagnostic(input: HerdrDiagInput | undefined): string
 		`       原因：${reason}`,
 		`       结论：ui=${str(d.ui)} → 实际 ${str(d.actual)}`,
 		`- Router 提示词：${str(d.routerSource)} · ${bytes === undefined ? MISSING : String(bytes)} 字节${file}${extra}`,
+		agentLine,
 	];
 }
 
@@ -438,11 +452,35 @@ function paneLabelOf(paneId: string): string | undefined {
 const PANE_GET_CACHE_MS = 3000;
 const paneGetCache = new Map<string, { at: number; label: string | undefined }>();
 
+/**
+ * `paneList` 的**微缓存**（200ms）。
+ *
+ * 为什么要：`waitPaneDone` 每个采样周期除了 `read` 还要 `alive()` + `agentStatus()`，
+ * 三处都调 `pane list` 就是一轮 3 次 herdr CLI 进程。200ms 内同 key 只拉一次就够了
+ * （采样周期 800ms，`alive()` 依赖的「pane 真没了能不能反映出来」在这个延迟下完全够用）。
+ *
+ * ⚠️ **只在命令成功返回时写缓存**：读失败（pane 已关 / herdr 抽风）缓存成「还在」
+ * 比多一次 CLI 调用危险得多 —— 上层 `alive()` 会据此以为 pane 活着。
+ */
+const PANE_LIST_CACHE_MS = 200;
+const paneListCache = new Map<string, { at: number; list: PaneInfo[] }>();
+
+/** 返回浅拷贝：调用方会就地改 label（paneList 自己就改），别把缓存改了 */
+function clonePaneList(list: PaneInfo[]): PaneInfo[] {
+	return list.map((p) => ({ ...p }));
+}
+
 export function paneList(opts: { labelFallback?: boolean } = {}): PaneInfo[] {
+	const cacheKey = opts.labelFallback === false ? "nofb" : "fb";
+	const cached = paneListCache.get(cacheKey);
+	if (cached && Date.now() - cached.at < PANE_LIST_CACHE_MS) return clonePaneList(cached.list);
 	const raw = runJson(["pane", "list"]);
-	if (raw === undefined) return [];
+	if (raw === undefined) return []; // 失败不写缓存（下次必须重新问 CLI）
 	const list = parsePaneList(raw);
-	if (opts.labelFallback === false) return list;
+	if (opts.labelFallback === false) {
+		paneListCache.set(cacheKey, { at: Date.now(), list: clonePaneList(list) });
+		return list;
+	}
 	const now = Date.now();
 	let missing = 0;
 	for (const p of list) {
@@ -463,6 +501,7 @@ export function paneList(opts: { labelFallback?: boolean } = {}): PaneInfo[] {
 		for (const [k] of sorted.slice(0, 100)) paneGetCache.delete(k);
 	}
 	void missing;
+	paneListCache.set(cacheKey, { at: Date.now(), list: clonePaneList(list) });
 	return list;
 }
 
