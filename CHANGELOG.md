@@ -2,6 +2,17 @@
 
 格式要求：每个版本用 `## x.y.z` 开头（pi 靠它解析，用于更新后显示「Extension Updates」）。
 
+## 2.10.7
+
+**`/aidoctor` 增加「扩展源 vs 已装副本」差异检查**
+
+- `ai-configure/doctor.ts` 新增 `extensionSourceDrift()`：按清单里的 `files` 逐文件 **sha256** 比对
+  `<sourceRoot>/<rel>` 与 `<agentDir>/extensions/<rel>`（和 `install.ps1` 同口径，不看 mtime/size）。
+- `/aidoctor` 输出一行：一致（N 个文件）/ N 个不一致 → 列出最多 4 个文件名（跑 `.\install.ps1` 同步）/
+  未记录（重跑一次 install.ps1 会把源路径写进清单）/ sourceRoot 不存在（清单已过期）。
+- `install.ps1` 写清单时记录 `sourceRoot`（源目录绝对路径），清单 `version` 2 → **3**；
+  旧清单（version 2，无 `sourceRoot`）照常能读，只是 `/aidoctor` 会提示「未记录」。
+
 ## 2.10.6
 
 **修复：分屏 worker 已答完却判不出完成（issue #3）**

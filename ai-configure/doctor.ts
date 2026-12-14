@@ -8,9 +8,12 @@
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { collectDiagnoseFacts, diagnoseSummaryLine, writeDiagnoseReport } from "./diagnose";
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { readFileSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { stripBom } from "./shared";
 
 /** 插件版本：从包根 package.json 读（读不到就 "?"，报告里不影响排障） */
 const PLUGIN_VERSION = (() => {
@@ -91,6 +94,13 @@ export function showDoctor(ctx: ExtensionContext): void {
 	L.push(`- 子代理面板：${panelMode()}`);
 	// 分屏为什么没生效 / Router 提示词到底读的哪份 —— 都摊开（全部 try/catch，绝不抛）
 	L.push(...herdrDiagnosticLines(cwd));
+	// 扩展源 vs 已装副本：改完代码忘了跑 install.ps1 时一眼能看见（sha256 逐文件比）
+	try {
+		const l = extensionSourceLine();
+		if (l) L.push(l);
+	} catch {
+		/* 比对失败不影响 doctor 本体 */
+	}
 	L.push(`- 助理会话目录：${assistantSessionRoot()}`);
 	L.push(`- 影子目录根：${shadowRoot()} · 本地 MCP 目录：${localCatalogPath()}`);
 	L.push("");
@@ -170,6 +180,72 @@ export function herdrDiagnosticLines(cwd: string): string[] {
 	} catch {
 		return formatHerdrDiagnostic(undefined);
 	}
+}
+
+/**
+ * 扩展源 vs 已装副本的差异（给 `/aidoctor` 看「改完代码忘了跑 install.ps1」）。
+ * 逐文件 sha256 比（和 install.ps1 同口径），不看 mtime/size。
+ */
+export interface ExtSourceDrift {
+	status: "ok" | "drift" | "no-manifest" | "no-source" | "no-source-dir";
+	source?: string;
+	total: number;
+	/** 不一致的相对路径（`ai-configure/delegate.ts` 这种，正斜杠） */
+	differing: string[];
+}
+
+function sha256OfFile(file: string): string | undefined {
+	try {
+		return createHash("sha256").update(readFileSync(file)).digest("hex");
+	} catch {
+		return undefined;
+	}
+}
+
+export function extensionSourceDrift(agentDir: string = getAgentDir()): ExtSourceDrift {
+	let raw: string;
+	try {
+		raw = readFileSync(join(agentDir, ".installed-by-pi-extensions.json"), "utf8");
+	} catch {
+		return { status: "no-manifest", total: 0, differing: [] };
+	}
+	let manifest: { sourceRoot?: unknown; files?: unknown };
+	try {
+		manifest = JSON.parse(stripBom(raw)) as { sourceRoot?: unknown; files?: unknown };
+	} catch {
+		return { status: "no-manifest", total: 0, differing: [] };
+	}
+	const sourceRoot = typeof manifest?.sourceRoot === "string" ? manifest.sourceRoot.trim() : "";
+	if (!sourceRoot) return { status: "no-source", total: 0, differing: [] };
+	let isDir = false;
+	try {
+		isDir = statSync(sourceRoot).isDirectory();
+	} catch {
+		isDir = false;
+	}
+	if (!isDir) return { status: "no-source-dir", source: sourceRoot, total: 0, differing: [] };
+	const files = Array.isArray(manifest.files) ? manifest.files.filter((f): f is string => typeof f === "string") : [];
+	const differing: string[] = [];
+	for (const f of files) {
+		const rel = f.replace(/\\/g, "/");
+		const a = sha256OfFile(join(sourceRoot, rel));
+		const b = sha256OfFile(join(agentDir, "extensions", rel));
+		if (!a || !b || a !== b) differing.push(rel);
+	}
+	return { status: differing.length === 0 ? "ok" : "drift", source: sourceRoot, total: files.length, differing };
+}
+
+/** `/aidoctor` 的那一行文案（no-manifest 返回 undefined = 不打印） */
+export function extensionSourceLine(agentDir: string = getAgentDir()): string | undefined {
+	const d = extensionSourceDrift(agentDir);
+	if (d.status === "no-manifest") return undefined;
+	if (d.status === "no-source") return "- 扩展源：未记录（重跑一次 install.ps1 会把源路径写进清单）";
+	if (d.status === "no-source-dir") return `- 扩展源：${d.source} 不存在（清单里的 sourceRoot 已过期）`;
+	if (d.status === "ok") return `- 扩展源 vs 已装：一致（${d.total} 个文件）`;
+	const names = d.differing.map((p) => basename(p));
+	const shown = names.slice(0, 4).join(", ");
+	const more = names.length > 4 ? `…共 ${names.length} 个` : "";
+	return `- 扩展源 vs 已装：${d.differing.length} 个不一致 → ${shown}${more}（跑 .\\install.ps1 同步）`;
 }
 
 /**

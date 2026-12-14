@@ -3796,6 +3796,43 @@ allOk =
 		{ PI_CODING_AGENT_DIR: join(tmp, "agent-launcher") },
 	) && allOk;
 
+// ---------- 套件：扩展源 vs 已装副本差异检查（/aidoctor 的那一行）----------
+// 痛点：改完 ai-configure 的源码忘了跑 install.ps1 → 装的还是旧副本，行为对不上还查不出原因。
+// 口径必须和 install.ps1 一致（逐文件 sha256），不看 mtime/size。
+bundle("doctor.ts", "doctor-drift.mjs");
+allOk =
+	runSuite(
+		"doctor：扩展源 vs 已装副本（sha256 逐文件比 / 旧清单兼容）",
+		join(tmp, "doctor-drift.mjs"),
+		[
+			'const fs = await import("node:fs");',
+			'const pth = await import("node:path");',
+			'const rootT = process.env.PI_CODING_AGENT_DIR;',
+			'const agent = pth.join(rootT, "agent");',
+			'const src = pth.join(rootT, "src");',
+			'const put = (f, c) => { fs.mkdirSync(pth.dirname(f), { recursive: true }); fs.writeFileSync(f, c, "utf8"); };',
+			'const manifest = (o) => put(pth.join(agent, ".installed-by-pi-extensions.json"), JSON.stringify(o));',
+			'put(pth.join(src, "ai-configure", "delegate.ts"), "A");',
+			'put(pth.join(src, "ai-configure", "herdr.ts"), "B");',
+			'put(pth.join(agent, "extensions", "ai-configure", "delegate.ts"), "A");',
+			'put(pth.join(agent, "extensions", "ai-configure", "herdr.ts"), "B");',
+			'manifest({ version: 3, updatedAt: "2026-01-01T00:00:00", sourceRoot: src, files: ["ai-configure\\\\delegate.ts", "ai-configure\\\\herdr.ts"], plugins: ["ai-configure"] });',
+			'let d = extensionSourceDrift(agent);',
+			'ok("1 清单含 sourceRoot 且文件一致 → ok 且 differing 为空", d.status === "ok" && d.differing.length === 0 && d.total === 2);',
+			'put(pth.join(src, "ai-configure", "herdr.ts"), "B-changed");',
+			'd = extensionSourceDrift(agent);',
+			'ok("2 改了源文件 → drift 且 differing 含 ai-configure/herdr.ts", d.status === "drift" && d.differing.includes("ai-configure/herdr.ts"));',
+			'put(pth.join(src, "ai-configure", "herdr.ts"), "B");',
+			'manifest({ version: 2, updatedAt: "2026-01-01T00:00:00", files: ["ai-configure\\\\delegate.ts"], plugins: ["ai-configure"] });',
+			'd = extensionSourceDrift(agent);',
+			'ok("3 旧清单(v2) 无 sourceRoot → no-source", d.status === "no-source");',
+			'manifest({ version: 3, sourceRoot: pth.join(rootT, "no-such-src"), files: ["ai-configure\\\\delegate.ts"] });',
+			'd = extensionSourceDrift(agent);',
+			'ok("4 sourceRoot 目录不存在 → no-source-dir", d.status === "no-source-dir");',
+		],
+		{ PI_CODING_AGENT_DIR: join(tmp, "agent-drift") },
+	) && allOk;
+
 rmSync(tmp, { recursive: true, force: true });
 
 if (allOk) {

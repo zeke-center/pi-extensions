@@ -349,10 +349,11 @@ if (-not $List -and -not $skipExtensions -and -not $partial) {
 		# ⚠️ 要记**全部**同步过的文件（含插件目录里带路径的），否则插件内部删掉的文件下次清不掉。
 		$allFiles = @($extItems | ForEach-Object { $_.Rel })
 		$newState = [pscustomobject]@{
-			version   = 2
-			updatedAt = (Get-Date).ToString('s')
-			files     = $allFiles
-			plugins   = @($pluginNames)
+			version    = 3
+			updatedAt  = (Get-Date).ToString('s')
+			sourceRoot = $srcDir
+			files      = $allFiles
+			plugins    = @($pluginNames)
 		}
 		($newState | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $statePath -Encoding UTF8
 	} catch {
