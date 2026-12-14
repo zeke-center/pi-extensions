@@ -2,6 +2,19 @@
 
 格式要求：每个版本用 `## x.y.z` 开头（pi 靠它解析，用于更新后显示「Extension Updates」）。
 
+## 2.10.8
+
+**修复：续跑时拿上一轮旧正文当本次结果（issue #4）**
+
+- 问题：续跑时分屏 worker 刚开始干活，pane 3~4 秒就判 done 并关闭，`resultLen` 与上一轮一字不差
+  —— 把**上一轮的旧正文**当成了本轮结果。
+- 根因：闸② 用「assistant 条数 +1」当「有正文」—— `countAssistantTurns` 数**所有** `role === "assistant"`
+  的记录（含只有 toolCall、没正文的那种），而 `lastAssistantTextIn` 会跳过没正文的返回上一轮正文
+  → 条数涨了、正文没变，闸② 却放行。
+- 修法：闸② 改成「**正文真的变了**（`text !== 启动前基线`）」；基线在 `paneRun` **之前**取
+  （否则快任务干完了才取基线 → 永远判不出完成，退化成超时）；`sawAgentWorking` 只记账、不当闸
+  （OR 版：正文变了本身就证明干过活，采样周期 800ms 可能采不到 working）；stalled 分支的复核同步改用 `textChanged`。
+
 ## 2.10.7
 
 **`/aidoctor` 增加「扩展源 vs 已装副本」差异检查**

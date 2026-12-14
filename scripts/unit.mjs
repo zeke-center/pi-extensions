@@ -1065,6 +1065,94 @@ allOk =
 		],
 		{ TPROJ: proj, PI_CODING_AGENT_DIR: join(tmp, "agent-agent-status") },
 	) && allOk;
+// ---------- 套件 2.0：闸② 用「正文基线」而不是「条数 +1」（issue #4）----------
+// issue #4：2.10.6 回归 —— 续跑时拿上一轮旧正文当本次结果，pane 3 秒就关、resultLen 与上一轮一字不差。
+// 根因：闸② 用「assistant 条数 +1」当「有正文」—— countAssistantTurns 数所有 assistant 记录
+// （含只有 toolCall 没正文的），lastAssistantTextIn 会跳过没正文的返回上一轮 → 条数涨了正文没变。
+// 修法：闸② = 正文真的变了（text !== 启动前基线）；基线在 paneRun 之前取（防快任务取晚）；
+// sawAgentWorking 只记账不当闸（OR 版，防快任务采样不到 working 时退化成超时）。
+bundle("delegate.ts", "delegate-textbase.mjs");
+allOk =
+	runSuite(
+		"delegate：闸② 正文基线（issue #4）",
+		join(tmp, "delegate-textbase.mjs"),
+		[
+			'const tbKeepAlive = setInterval(() => {}, 50);',
+			'const tbNL = String.fromCharCode(10);',
+			'const tbDir = join(tmpdir(), "text-base-sess-" + Math.random().toString(36).slice(2, 8));',
+			'mkdirSync(tbDir, { recursive: true });',
+			'const tbFile = (sid) => join(tbDir, "20260101-000000-1_" + sid + ".jsonl");',
+			'const tbBody = (i) => "第" + i + "轮正文：查完了，结果在下面" + tbNL + "（纯正文，不含 result 标签与回执关键字）";',
+			'const tbAsst = (i) => JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: tbBody(i) }] } }) + tbNL;',
+			'const tbToolCall = JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "read", arguments: {} }] } }) + tbNL;',
+			'const tbReceipt = JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "状态: 完成" + tbNL + "结论: 原逻辑走通" + tbNL + "证据: 见上" }] } }) + tbNL;',
+			'const tbPush = (f, s) => writeFileSync(f, readFileSync(f, "utf8") + s, "utf8");',
+			'const tbSlot = (p) => ({ index: 1, paneId: p, where: "main" });',
+			// ---- 1. issue #4 关键必红用例 ----
+			'writeFileSync(tbFile("sid-bug"), tbAsst(1), "utf8");',
+			'let tbBugPushed = 0;',
+			'const tbBug = await waitPaneDone(tbSlot("wA:bug"), tbDir, "sid-bug", 2500, undefined, true, { read: () => { if (tbBugPushed === 0) { tbBugPushed = 1; tbPush(tbFile("sid-bug"), tbToolCall); } return { ok: true, text: "π 输入框" }; }, alive: () => true, agentStatus: () => "idle", sampleMs: 20, receiptStableMs: 999999 });',
+			'ok("issue #4 必红：续跑 + 一开始 idle + 旧正文 + 只多一条无正文 assistant(toolCall) → 不判 done（旧代码因条数 +1 误判）", tbBug.outcome !== "done" && tbBug.outcome === "timeout");',
+			'ok("issue #4 必红：text 仍是上一轮旧正文（拿它判 done 就是拿旧正文当本轮结果）", tbBug.text.includes("第1轮正文"));',
+			// ---- 2. working + 正文变新 + idle 稳定 → done ----
+			'writeFileSync(tbFile("sid-ok"), tbAsst(1), "utf8");',
+			'let tbOkPushed = 0;',
+			'let tbOkAgN = 0;',
+			'const tbOk = await waitPaneDone(tbSlot("wA:ok"), tbDir, "sid-ok", 3000, undefined, true, { read: () => { if (tbOkPushed === 0) { tbOkPushed = 1; tbPush(tbFile("sid-ok"), tbAsst(2)); } return { ok: true, text: "π 输入框" }; }, alive: () => true, agentStatus: () => { tbOkAgN += 1; return tbOkAgN <= 2 ? "working" : "idle"; }, sampleMs: 20, receiptStableMs: 999999 });',
+			'ok("working + 正文变新 + 之后 idle 稳定 → done", tbOk.outcome === "done");',
+			'ok("done 带出的是本轮新正文（不是上一轮旧正文）", tbOk.text.includes("第2轮正文"));',
+			'ok("stallLog 记录 sawWorking=true（只记账，不进 if 条件）", tbOk.stallLog.some((s) => s.includes("sawWorking=true")));',
+			// ---- 3. working 过但正文没变 → 不判 ----
+			'writeFileSync(tbFile("sid-noworkbody"), tbAsst(1), "utf8");',
+			'let tbNwbAgN = 0;',
+			'const tbNwb = await waitPaneDone(tbSlot("wA:nwb"), tbDir, "sid-noworkbody", 2200, undefined, true, { read: () => ({ ok: true, text: "π 输入框" }), alive: () => true, agentStatus: () => { tbNwbAgN += 1; return tbNwbAgN <= 2 ? "working" : "idle"; }, sampleMs: 20, receiptStableMs: 999999 });',
+			'ok("working 过但正文没变（还是旧正文）→ 不判 done", tbNwb.outcome === "timeout");',
+			// ---- 4. done 状态同样算完成（正文变新）----
+			'writeFileSync(tbFile("sid-agdone"), tbAsst(1), "utf8");',
+			'let tbDnPushed = 0;',
+			'const tbAgDone = await waitPaneDone(tbSlot("wA:dn"), tbDir, "sid-agdone", 3000, undefined, true, { read: () => { if (tbDnPushed === 0) { tbDnPushed = 1; tbPush(tbFile("sid-agdone"), tbAsst(2)); } return { ok: true, text: "π 输入框" }; }, alive: () => true, agentStatus: () => "done", sampleMs: 20, receiptStableMs: 999999 });',
+			'ok("agent_status=done + 正文变新 → done", tbAgDone.outcome === "done");',
+			// ---- 5. working → 不判完成 ----
+			'writeFileSync(tbFile("sid-work"), tbAsst(1), "utf8");',
+			'let tbWkPushed = 0;',
+			'const tbWork = await waitPaneDone(tbSlot("wA:wk"), tbDir, "sid-work", 400, undefined, true, { read: () => { if (tbWkPushed === 0) { tbWkPushed = 1; tbPush(tbFile("sid-work"), tbAsst(2)); } return { ok: true, text: "π 输入框" }; }, alive: () => true, agentStatus: () => "working", sampleMs: 20, receiptStableMs: 999999 });',
+			'ok("working（正文变了也不判）→ 不判完成", tbWork.outcome === "timeout");',
+			// ---- 6. 会话里完全没有正文 → 不判 ----
+			'writeFileSync(tbFile("sid-nobody"), "", "utf8");',
+			'const tbNoBody = await waitPaneDone(tbSlot("wA:nb"), tbDir, "sid-nobody", 400, undefined, true, { read: () => ({ ok: true, text: "π 输入框" }), alive: () => true, agentStatus: () => "idle", sampleMs: 20, receiptStableMs: 999999 });',
+			'ok("会话里完全没有正文 → 不判 done", tbNoBody.outcome === "timeout");',
+			// ---- 7. idle/working 抖动 → 稳定计时被重置（timeout 2000 > 1500 才验得出）----
+			'writeFileSync(tbFile("sid-jit"), tbAsst(1), "utf8");',
+			'let tbJitN = 0;',
+			'let tbJitPushed = 0;',
+			'const tbJit = await waitPaneDone(tbSlot("wA:jit"), tbDir, "sid-jit", 2000, undefined, true, { read: () => { if (tbJitPushed === 0) { tbJitPushed = 1; tbPush(tbFile("sid-jit"), tbAsst(2)); } return { ok: true, text: "π 输入框" }; }, alive: () => true, agentStatus: () => { tbJitN += 1; return tbJitN % 2 === 0 ? "idle" : "working"; }, sampleMs: 20, receiptStableMs: 999999 });',
+			'ok("正文已变但 idle/working 来回跳 → 稳定计时被重置，不判 done", tbJit.outcome === "timeout");',
+			// ---- 8. 拿不到 agent_status → 走原逻辑（回执正文），不崩 ----
+			'writeFileSync(tbFile("sid-noag"), tbAsst(1), "utf8");',
+			'let tbNoagPushed = 0;',
+			'const tbNoAg = await waitPaneDone(tbSlot("wA:noag"), tbDir, "sid-noag", 400, undefined, true, { read: () => { if (tbNoagPushed === 0) { tbNoagPushed = 1; tbPush(tbFile("sid-noag"), tbAsst(2)); } return { ok: true, text: "π 输入框" }; }, alive: () => true, sampleMs: 20, receiptStableMs: 999999 });',
+			'ok("拿不到 agent_status → 不崩、不判 done，并留一条说明", tbNoAg.outcome === "timeout" && tbNoAg.stallLog.some((s) => s.includes("拿不到 herdr 的 agent_status")));',
+			'writeFileSync(tbFile("sid-res"), tbAsst(1) + tbAsst(2) + tbReceipt, "utf8");',
+			'const tbRes = await waitPaneDone(tbSlot("wA:res"), tbDir, "sid-res", 800, undefined, true, { read: () => ({ ok: true, text: "π 输入框" }), alive: () => true, sampleMs: 20, receiptStableMs: 30 });',
+			'ok("拿不到 agent_status → 回执正文软信号照旧判 done（原逻辑不退化）", tbRes.outcome === "done");',
+			// ---- 9. 快任务：从没见过 working（一直 idle），但正文已变 → 仍判 done（OR 版）----
+			'writeFileSync(tbFile("sid-fast"), tbAsst(1), "utf8");',
+			'let tbFastPushed = 0;',
+			'const tbFast = await waitPaneDone(tbSlot("wA:fast"), tbDir, "sid-fast", 3000, undefined, true, { read: () => { if (tbFastPushed === 0) { tbFastPushed = 1; tbPush(tbFile("sid-fast"), tbAsst(2)); } return { ok: true, text: "π 输入框" }; }, alive: () => true, agentStatus: () => "idle", sampleMs: 20, receiptStableMs: 999999 });',
+			'ok("快任务：采样期间从没见过 working（一直 idle）但正文已变 → 仍判 done（OR 版）", tbFast.outcome === "done");',
+			'ok("快任务：stallLog 里 sawWorking=false（确实没采到 working，仍判完成）", tbFast.stallLog.some((s) => s.includes("sawWorking=false")));',
+			// ---- 10. 基线取晚 / 提前传 ----
+			'writeFileSync(tbFile("sid-early"), tbAsst(1) + tbAsst(2), "utf8");',
+			'const tbEarly = await waitPaneDone(tbSlot("wA:early"), tbDir, "sid-early", 3000, undefined, true, { read: () => ({ ok: true, text: "π 输入框" }), alive: () => true, agentStatus: () => "idle", sampleMs: 20, receiptStableMs: 999999, assistantBase: 1, assistantTextBase: tbBody(1) });',
+			'ok("基线提前传：text 已是新正文（≠ 启动前旧基线）+ idle → done（快任务干完了也判得出）", tbEarly.outcome === "done" && tbEarly.text.includes("第2轮正文"));',
+			'writeFileSync(tbFile("sid-late"), tbAsst(1) + tbAsst(2), "utf8");',
+			'const tbLate = await waitPaneDone(tbSlot("wA:late"), tbDir, "sid-late", 500, undefined, true, { read: () => ({ ok: true, text: "π 输入框" }), alive: () => true, agentStatus: () => "idle", sampleMs: 20, receiptStableMs: 999999, assistantBase: 2, assistantTextBase: tbBody(2) });',
+			'ok("基线传的就是当前正文 → 正文没变 → 不判 done", tbLate.outcome === "timeout");',
+			'clearInterval(tbKeepAlive);',
+		],
+		{ TPROJ: proj, PI_CODING_AGENT_DIR: join(tmp, "agent-textbase") },
+	) && allOk;
+
 
 // ---------- 套件 1.7：保留 pane 的处置（停 / 列出 / 关闭 / 回收 / TTL）----------
 // 踩过的真 bug：子助理停下来后**关不掉 pane** ——

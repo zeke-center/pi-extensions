@@ -2993,6 +2993,13 @@ export interface PaneWaitOps {
 	 * 已经跑满的会话会立刻被砍（卡片上白写着「resume 能接着干」）。
 	 */
 	maxTurns?: number;
+	/**
+	 * 启动前的 assistant 条数基线（不传 = 退回到 waitPaneDone 第一轮读到会话文件时才取；
+	 * 单测/旧调用方兼容）。生产在 paneRun 之前取，防快任务把基线取晚。
+	 */
+	assistantBase?: number;
+	/** 启动前的 assistant 正文基线（不传就在 waitPaneDone 第一轮才取，快任务会把基线取晚） */
+	assistantTextBase?: string;
 	/** herdr 的 agent_status（idle/working/done）；拿不到就 undefined —— 不影响原判定 */
 	agentStatus?(paneId: string): string | undefined;
 	/** 看门狗静止阈值（默认 PANE_IDLE_MS；单测注入小值，否则要真等 90s） */
@@ -3055,6 +3062,13 @@ export async function waitPaneDone(
 	 * 会把**上一轮的答案**当成本轮结果回投（issue #2 修过的同一类错误）。
 	 */
 	let assistantBase: number | null = null;
+	// 闸② 的正文基线：启动前最后一条 assistant 正文。调用方在 paneRun 之前传进来（ops.assistantTextBase），
+	// 没传就先留 null，第一轮读到会话文件时再取（快任务会把基线取晚 → 判不出完成）。
+	let assistantTextBase: string | null = null;
+	if (typeof ops.assistantBase === "number" && Number.isFinite(ops.assistantBase)) assistantBase = ops.assistantBase;
+	if (ops.assistantTextBase !== undefined) assistantTextBase = ops.assistantTextBase;
+	/** 采样期间见过 working 吗（只记账/日志；**不当闸**，见闸② OR 版说明） */
+	let sawAgentWorking = false;
 	let turnWarned = false;
 	let text = "";
 	// ---- 卡死看门狗的账 ----
@@ -3090,7 +3104,16 @@ export async function waitPaneDone(
 			// （file 还找不到时不能定基：拿 0 当基会让 resume 的旧账立刻算成「本次新增」）
 			const turnsNow = file ? countAssistantTurns(file) : 0;
 			if (file && assistantBase === null) assistantBase = turnsNow;
-			/** 本次新增了 assistant 正文吗（闸② / stalled 复核都用它） */
+			if (file && assistantTextBase === null) assistantTextBase = text;
+			/**
+			 * 闸②（核心）：**正文真的变了** —— 不能只看 assistant 条数 +1：
+			 * `countAssistantTurns` 数所有 assistant 记录（含只有 toolCall 没正文的），而
+			 * `lastAssistantTextIn` 会跳过没正文的、返回上一轮旧正文 → 条数涨了正文没变。
+			 * 也不要求采样期间见过 working（OR 版）：正文变了本身就是「干过活」的充分证据，
+			 * 而采样周期 800ms，快任务可能两次采样间就 working→idle。
+			 */
+			const textChanged = assistantTextBase !== null && text.trim().length > 0 && text !== assistantTextBase;
+			/** 本次新增了 assistant 条数吗（旧闸②，仅留作 maxTurns 之外的事实记录） */
 			const freshBody = assistantBase !== null && turnsNow > assistantBase;
 			// ---- 轮数上限：80% 催一次收尾 / 到顶就停（已产出的正文照样归档，卡片标 partial）----
 			if (turnLimit) {
@@ -3171,11 +3194,12 @@ export async function waitPaneDone(
 			} else if (agent === "idle" || agent === "done") {
 				if (!agentIdleSinceAt) agentIdleSinceAt = Date.now();
 				const settledMs = Date.now() - agentIdleSinceAt;
-				if (delivered && freshBody && settledMs >= AGENT_IDLE_SETTLE_MS) {
-					stallLog.push(`[agent] agent_status=${agent} 且本次已有正文 → 判完成`);
+				if (delivered && textChanged && settledMs >= AGENT_IDLE_SETTLE_MS) {
+					stallLog.push(`[agent] agent_status=${agent} 且正文已变（sawWorking=${sawAgentWorking}）→ 判完成`);
 					return { outcome: "done", text: text || tail, tail, stallLog };
 				}
 			} else {
+				if (agent === "working") sawAgentWorking = true; // once true 不重置；只记账，不进 if 条件
 				agentIdleSinceAt = 0; // working / 其他值 → 抖动，窗口重算（闸③）
 			}
 
@@ -3218,7 +3242,7 @@ export async function waitPaneDone(
 				// 看门狗动手前再核一次：herdr 说 idle + 本次已有正文 → 它是干完了，不是卡死。
 				// 以前直接收 pane + 降级 rpc 重跑，已干完的任务会被从头再跑一遍（可能已用 48/60 轮）。
 				const agentIdle = agent === "idle" || agent === "done";
-				if (agentIdle && freshBody) {
+				if (agentIdle && textChanged) {
 					stallLog.push(
 						`[看门狗] 屏幕 ${Math.round((Date.now() - lastChangeAt) / 1000)}s 无变化，但 agent_status=${agent} 且本次已有正文 → 按完成收（不重跑）`,
 					);
@@ -3453,6 +3477,11 @@ async function tryRunInHerdr(
 		const sessionFileBefore = findSessionFileIn(opt.sessionDir, opt.names.id);
 		const existedBefore = sessionFileBefore !== undefined;
 		const baseline = userTextsIn(sessionFileBefore).length;
+		// 闸② 的 assistant 基线同样必须在 writePaneLauncher / paneRun 之前取：
+		// waitPaneDone 是在「pane 启动 + 配送校验」之后才调用的（中间隔 1~3 秒），
+		// 快任务在这段时间干完 → 第一轮才取基线会把新那条算进去 → 永远判不出完成。
+		const assistantBaseBefore = sessionFileBefore ? countAssistantTurns(sessionFileBefore) : 0;
+		const assistantTextBefore = lastAssistantTextIn(sessionFileBefore);
 		stage = "launch";
 		script = writePaneLauncher(tpl, interactive, opt, `${opt.names.id}-${slot.index}`);
 		if (!script || !paneRun(slot.paneId, paneLaunchCommand(script))) {
@@ -3559,6 +3588,8 @@ async function tryRunInHerdr(
 			res = await waitPaneDone(slot, opt.sessionDir, opt.names.id, opt.timeoutMs, opt.signal, delivered, {
 				...realPaneWaitOps,
 				maxTurns,
+				assistantBase: assistantBaseBefore,
+				assistantTextBase: assistantTextBefore,
 				// 健康灯同步到面板小票上（卡片自己的文案由 live.ts 的 healthLine 算）
 				onHealth: (verdict, sample) => {
 					const changed = job.health !== verdict.health;
