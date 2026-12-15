@@ -4949,6 +4949,7 @@ function writeBgTask(t: BgTaskNext): BgTaskFile | undefined {
 	try {
 		const merged = mergeBgTask(readBgTask(t.id), t);
 		writeFileSync(bgFile(t.id), JSON.stringify(merged, null, 2), "utf8");
+		invalidateBgCounts();
 		return merged;
 	} catch {
 		return undefined;
@@ -6309,6 +6310,7 @@ function rememberCurrentSession(ctx: ExtensionContext): void {
 	} catch {
 		/* 拿不到就算了 */
 	}
+	invalidateBgCounts();
 }
 
 /** 这条后台结果是不是本会话派发的？
@@ -6699,7 +6701,7 @@ export function bgBusySkipSnapshot(): BgBusySkip | undefined {
 function noteBgBusySkip(now: number): void {
 	let pending = 0;
 	try {
-		pending = listBgTasks().filter((t) => t.status !== "running" && !t.delivered && !t.undelivered && isOwnBgTask(t)).length;
+		pending = pendingBgCount();
 	} catch {
 		pending = 0;
 	}
@@ -6823,22 +6825,63 @@ async function pollBgTasks(): Promise<void> {
 	}
 }
 
+/**
+ * 待投 / 已放弃 的**计数快照**（issue #8）。
+ *
+ * 为什么要有：看板右栏每帧都问这两个数 —— 以前每次都 `listBgTasks()` 全扫一遍
+ * （189 条 .bg = 每帧 378 次同步 readFileSync），在 Herdr/Tabby 里打字肉眼可见地卡。
+ * 现在：同一次扫描算出两个数并缓存 1 秒；**写盘 / 换会话 / 回收**立刻失效。
+ */
+export const BG_COUNTS_TTL_MS = 1000;
+let bgCountsSnap: { at: number; sessionKey: string; pending: number; abandoned: number } | undefined;
+
+function bgCountsSessionKey(): string {
+	return `${currentSessionFile ?? ""}\u0000${currentSessionId ?? ""}`;
+}
+
+/** 让下一次计数重新扫盘（本地写盘 / 会话切换 / 回收之后调） */
+export function invalidateBgCounts(): void {
+	bgCountsSnap = undefined;
+}
+
+/** 从一份已读到的任务表算两个计数（纯函数，便于单测） */
+export function countBgTasks(tasks: BgTaskFile[]): { pending: number; abandoned: number } {
+	let pending = 0;
+	let abandoned = 0;
+	for (const t of tasks) {
+		if (t.status === "running" || t.delivered) continue;
+		if (!isOwnBgTask(t)) continue;
+		if (t.undelivered) abandoned++;
+		else pending++;
+	}
+	return { pending, abandoned };
+}
+
+/** 待投 / 已放弃 的计数（带 1 秒快照：同一秒内多次调用不读盘） */
+export function bgCountSnapshot(): { pending: number; abandoned: number } {
+	const key = bgCountsSessionKey();
+	const now = Date.now();
+	if (bgCountsSnap && bgCountsSnap.sessionKey === key && now - bgCountsSnap.at < BG_COUNTS_TTL_MS) {
+		return { pending: bgCountsSnap.pending, abandoned: bgCountsSnap.abandoned };
+	}
+	let r = { pending: 0, abandoned: 0 };
+	try {
+		r = countBgTasks(listBgTasks());
+	} catch {
+		/* 读不到就 0 */
+	}
+	bgCountsSnap = { at: now, sessionKey: key, pending: r.pending, abandoned: r.abandoned };
+	return r;
+}
+
 /** 还在自动重试队列里的（!delivered && !undelivered）；只算本对话的 */
 export function pendingBgCount(): number {
-	try {
-		return listBgTasks().filter((t) => t.status !== "running" && !t.delivered && !t.undelivered && isOwnBgTask(t)).length;
-	} catch {
-		return 0;
-	}
+	return bgCountSnapshot().pending;
 }
 
 /** 已放弃、只能手动补投的（!delivered && undelivered） */
 export function abandonedBgCount(): number {
-	try {
-		return listBgTasks().filter((t) => t.status !== "running" && !t.delivered && !!t.undelivered && isOwnBgTask(t)).length;
-	} catch {
-		return 0;
-	}
+	return bgCountSnapshot().abandoned;
 }
 
 /** 未投递出去的条数（面板提示用）= 待投 + 已放弃。
@@ -6848,7 +6891,8 @@ export function abandonedBgCount(): number {
  * 否则会出现「提示有 1 条没回投，点了却说没有可重投的」。
  */
 export function undeliveredBgCount(): number {
-	return pendingBgCount() + abandonedBgCount();
+	const s = bgCountSnapshot();
+	return s.pending + s.abandoned;
 }
 
 /**
@@ -6920,6 +6964,7 @@ export function reapDeliveredBgTasks(now: number = Date.now(), dir: string = bgR
 			/* 删不掉就算了，下次启动再试 */
 		}
 	}
+	if (n > 0) invalidateBgCounts();
 	return n;
 }
 

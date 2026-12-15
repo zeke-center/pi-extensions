@@ -2,6 +2,18 @@
 
 格式要求：每个版本用 `## x.y.z` 开头（pi 靠它解析，用于更新后显示「Extension Updates」）。
 
+## 2.10.12
+
+**修复：看板右栏每帧同步读 2N 个后台任务文件导致 Pi 输入卡顿（issue #8）**
+
+- 症状：看板右栏每次渲染都调用 `pendingBgCount()` + `abandonedBgCount()`，各自全量 `listBgTasks()`（`readdirSync` + 每个 `.bg/*.json` 一次 `readFileSync` + `JSON.parse`）→ 每帧 2N 次同步读；n=189 时实测每帧 378 次读、中位 135ms，在 Herdr/Tabby 里打字肉眼可见地卡。
+- 根因：`assistantLines()` 每帧直接读这两个计数函数，没有缓存；同文件里 `cachedMcp` / `cachedPlugins` / `cachedAssistants` 早就都是缓存快照，唯独 bg 计数漏了这一环。`noteBgBusySkip()` 里还有一次全扫 `listBgTasks()`。
+- 修法：
+  - `delegate.ts` 新增 `BG_COUNTS_TTL_MS = 1000` 计数快照（`bgCountSnapshot()` / 纯函数 `countBgTasks()`）：同一次扫描算出 pending + abandoned 并缓存 1 秒；快照 key 带 `currentSessionFile` / `currentSessionId`，换会话自动失效。
+  - 失效点：`writeBgTask()` 写盘成功后、`reapDeliveredBgTasks()` 删了文件时、`rememberCurrentSession()` 刷新会话身份后调用 `invalidateBgCounts()`。
+  - `pendingBgCount()` / `abandonedBgCount()` / `undeliveredBgCount()` 改走快照；`noteBgBusySkip()` 复用 `pendingBgCount()`，不再自己全扫。`pollBgTasks()` 的同步扫描保留不动。
+  - `scripts/unit.mjs` 新增 issue #8 套件：零 IO 证明（绕过写函数删文件后缓存仍在）、`countBgTasks` 纯函数、写盘即失效、跨会话切换、40 帧模拟 0 次读盘。
+
 ## 2.10.11
 
 **修复：批量 item 的 `.bg` 永久丢失 `resultPath` + `BATCH_LIVE_MAX` 误卡记账（issue #7）**
