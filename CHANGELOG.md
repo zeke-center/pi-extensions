@@ -2,6 +2,19 @@
 
 格式要求：每个版本用 `## x.y.z` 开头（pi 靠它解析，用于更新后显示「Extension Updates」）。
 
+## 2.10.11
+
+**修复：批量 item 的 `.bg` 永久丢失 `resultPath` + `BATCH_LIVE_MAX` 误卡记账（issue #7）**
+
+- 现象：批量任务的 item 卡 `.bg` 记录里 `resultPath` 127/127 全空（**正文没丢**，只是元数据丢了）。
+- 根因：settle 顺序是 `archiveTaskRun()` → `onSettle`（`noteBatchItem()` → `writeBatchLiveItem()` 这时才建 item 卡）→ `writeHerdrBgTerminal()`。归档回写发生在 item 卡创建之前 → `readBgTask()` 读不到卡 → 整段跳过；而 `writeBatchLiveItem()` 建卡时又没带 `resultPath` → 永久缺失。汇总卡有 `archivePathOf` 兜底，所以只有 item 卡丢。
+- 同时 `writeBatchLiveItem()` 开头 `if (batch.liveWritten >= BATCH_LIVE_MAX) return;` 把**记账**也卡在 4 条：一批超过 4 件时第 5 件起连 `.bg` 记录都没有（`/agents bg` 看不到、不能单独 redeliver）。
+- 修法：
+  - `writeBatchLiveItem()` 建卡时从 `item.resultPath ?? archivePathOf.get(sessionId) ?? bgResultPathPending.get(id)` 补齐 `resultPath`（与汇总卡同一口径），取到后删 pending。
+  - `archiveTaskRun()` 卡不存在时把路径暂存进 `bgResultPathPending`（`archivePathOf` 旁），建卡时取；批次凑齐时清掉该批前缀残留 pending。
+  - `BATCH_LIVE_MAX` 只节流「回投」：记录一律写，超过上限的标 `delivered: true`（不再单独回投，结果已在汇总卡里）。
+  - `scripts/unit.mjs` 新增 issue #7 套件（archivePathOf / pending 补齐必红断言、8 件全有 `.bg` 记录、前 4 待投后 4 只记账），并更新既有短卡断言。
+
 ## 2.10.10
 
 **修复：`superagent.enabled=false` 时助理的 fs/exec/net 权限静默失效（issue #6）**

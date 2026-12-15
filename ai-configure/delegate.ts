@@ -1712,6 +1712,13 @@ function archiveSummary(r: RunResult | undefined, body: string): string {
 const archivePathOf = new Map<string, string>();
 
 /**
+ * bgId → 归档路径（暂存）：批量 item 卡**先归档、后建卡**（settle: archiveTaskRun →
+ * onSettle → writeBatchLiveItem），归档回写那一刻 `.bg` 文件还不存在，readBgTask 读不到。
+ * 先暂存在这里，建卡时取走（issue #7）。
+ */
+const bgResultPathPending = new Map<string, string>();
+
+/**
  * 单任务收尾：**把完整正文归档到文件**，并顺手把路径回写进 `.bg`（`resultPath`）。
  *
  * 为什么要做：回投卡里只有 90 字摘要，正文从来没落盘 —— 想细看只能 `/resume-agent`
@@ -1751,6 +1758,7 @@ function archiveTaskRun(a: {
 		if (path && a.bgId) {
 			const cur = readBgTask(a.bgId);
 			if (cur) writeBgTask({ ...cur, resultPath: path });
+			else bgResultPathPending.set(a.bgId, path); // 卡还没建（批量 item 先归档后建卡）→ 建卡时取
 		}
 		if (path) archivePathOf.set(a.names.id, path); // 批次汇总卡要逐件列出路径
 		return path;
@@ -4635,7 +4643,7 @@ interface BatchState {
 	deadlineAt: number;
 	/** 按任务序号存：pane 收尾 / 兜底 / catch 都可能来记同一条，序号去重 */
 	items: Map<number, BatchItem>;
-	/** 已经写过几条「实时短卡」（防刷屏上限，见 `BATCH_LIVE_MAX`） */
+	/** 已经排进回投的「实时短卡」数（防刷屏上限，见 `BATCH_LIVE_MAX`） */
 	liveWritten: number;
 }
 
@@ -4739,11 +4747,23 @@ export function batchLiveLiveText(seq: number, item: BatchItem): string {
  * `batch: true` → 投递时直出 resultText（不再套「子Agent 回来了」的壳）。
  */
 function writeBatchLiveItem(batch: BatchState, seq: number, item: BatchItem): void {
-	if (batch.liveWritten >= BATCH_LIVE_MAX) return; // 只写前 4 条（并发上限 4）
-	batch.liveWritten += 1;
+	const id = `${batch.id}:item:${seq}`;
+	// BATCH_LIVE_MAX 管的是**回投几条实时短卡**（防刷屏），不该管**记账**。
+	// 以前这里直接 return → 一批超过 4 件时第 5 件起连 .bg 记录都没有（/agents bg 看不到、不能单独 redeliver）。
+	// 现在：记录一律写；超过上限的那些标 delivered:true ——「不再单独回投」（结果已在批次汇总卡里）。
+	const deliver = batch.liveWritten < BATCH_LIVE_MAX;
+	if (deliver) batch.liveWritten += 1;
+	// 归档发生在建卡**之前**（settle: archiveTaskRun → onSettle → writeBatchLiveItem），
+	// 所以此刻 .bg 文件还不存在，archiveTaskRun 里那次回写必然读不到 → resultPath 永久丢。
+	// 这里从 archivePathOf（按 sessionId）/+ pending 表补齐（与汇总卡同一口径，issue #7）。
+	const resultPath =
+		item.resultPath ??
+		(item.sessionId ? archivePathOf.get(item.sessionId) : undefined) ??
+		bgResultPathPending.get(id);
+	if (resultPath) bgResultPathPending.delete(id);
 	const elapsedMs = Number(item.elapsedMs) || 0;
 	writeBgTask({
-		id: `${batch.id}:item:${seq}`,
+		id,
 		key: batch.key,
 		name: `${item.name || "worker"}#${seq}`,
 		task: batch.task,
@@ -4753,11 +4773,12 @@ function writeBatchLiveItem(batch: BatchState, seq: number, item: BatchItem): vo
 		status: item.outcome === "done" && !isDegradedNote(item.note) ? "done" : "failed",
 		resultText: batchLiveLiveText(seq, item),
 		finishedAt: Date.now(),
-		delivered: false,
+		delivered: !deliver,
 		batch: true,
 		ownerSessionFile: batch.ownerSessionFile,
 		ownerSessionId: batch.ownerSessionId,
 		deadlineAt: batch.deadlineAt,
+		...(resultPath ? { resultPath } : {}),
 	});
 }
 
@@ -4772,6 +4793,8 @@ function noteBatchItem(batch: BatchState, seq: number, item: BatchItem): void {
 	if (batchLiveEnabled()) writeBatchLiveItem(batch, seq, item);
 	if (batch.items.size < batch.expected) return;
 	pendingBatches.delete(batch.id);
+	// 整批凑齐：清掉该批前缀残留的 pending 路径（避免内存越积越多）
+	for (const k of [...bgResultPathPending.keys()]) if (k.startsWith(batch.id + ":")) bgResultPathPending.delete(k);
 
 	const items = [...batch.items.entries()]
 		.sort((a, b) => a[0] - b[0])
