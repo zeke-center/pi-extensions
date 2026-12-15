@@ -2,6 +2,22 @@
 
 格式要求：每个版本用 `## x.y.z` 开头（pi 靠它解析，用于更新后显示「Extension Updates」）。
 
+## 2.10.9
+
+**修复：未回投的后台任务永久堆积（issue #5）**
+
+- 现象：一批 `.bg` 小票停在 `attempts=3 / delivered=false / undelivered=false`，`lastError` 全是「主会话正在跑，等它空闲再投」，面板永远挂「没回投」也不再自动重试。
+- 三个缺陷：
+  1. **跳过不落盘**：`pollBgTasks()` 里 `attempts>=3` 永远走 skip 分支 `continue`，永远进不到 `catch` 里的 `planDeliverFailure`（唯一的超时判放弃）→ 卡永久停在「既不投也不标放弃」。
+  2. **「主会话正在跑」被当成投递失败**：`deliverBgTask()` 抛的这句被 catch 一律 `attempts + 1`，配额只有 3 次、退避 1s/2s/4s → 边聊边派这种常见用法几秒烧光配额。
+  3. **同循环连投自我放大**：`pollBgTasks` 一个循环里连投多条，投成功第 1 条就让主会话起新一轮（`isIdle()` 变 false）→ 同一次循环里的第 2 条在 `deliverBgTask` 里必然撞「主会话正在跑」→ 白烧 attempts。
+- 修法：
+  - 新增 `DELIVER_BUSY_MSG` / `isDeliveryBusy()`：忙是**可恢复状态**，catch 里走 `deliver.busy` 分支，**不涨 attempts**（不加 `busyWaits` / `BUSY_GIVEUP_MS`，复用 v2.10.6 已有的 `NEVER_ATTEMPTED_WINDOW_MS` 2 小时宽限）。
+  - 放弃决定**必须落盘**：skip 分支把 `!undelivered` 的卡写成 `undelivered: true` + 明确 `lastError`（含「手动补投：/agents bg redeliver」）并记 `deliver.abandon`；手动 `forcedDeliver` 那一轮照常放行。
+  - 一次 poll 只投一条：`deliver.ok` 之后 `break`，不再同循环连投。
+  - 面板 / doctor 拆开「待投」与「已放弃」：新增 `pendingBgCount()` / `abandonedBgCount()`（`undeliveredBgCount()` 保留兼容 = 两者之和）；`board.ts` 分别显示 `⚠ 待投 N` / `⚠ 已放弃 M（/agents bg redeliver）`，`doctor.ts` 改 `待投 p · 已放弃 a`。
+  - `scripts/unit.mjs` 新增 issue #5 套件（忙不算失败 / 放弃落盘必红断言 / 一次一条 / 两类计数 / 「投递未生效」放宽逻辑不受影响）。
+
 ## 2.10.8
 
 **修复：续跑时拿上一轮旧正文当本次结果（issue #4）**

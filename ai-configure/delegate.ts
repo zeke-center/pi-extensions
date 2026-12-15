@@ -6387,6 +6387,12 @@ export const DELIVER_RETRY_MAX = 6;
 export const NEVER_ATTEMPTED_WINDOW_MS = 2 * 60 * 60 * 1000;
 /** 「发了却没生效」的报错特征（deliverBgTask 自证失败时抛的那句） */
 export const DELIVER_NOT_EFFECTIVE = "投递未生效";
+/** 「主会话正忙」的报错特征：可恢复状态，**不消耗 attempts** */
+export const DELIVER_BUSY_MSG = "主会话正在跑";
+/** 这条报错算不算「主会话正忙」（可恢复状态，**不消耗 attempts**） */
+export function isDeliveryBusy(msg: string | undefined): boolean {
+	return String(msg ?? "").includes(DELIVER_BUSY_MSG);
+}
 
 function deliverBackoffMs(attempts: number): number {
 	return Math.min(DELIVER_BACKOFF_MAX_MS, 1000 * 2 ** Math.min(Math.max(0, Number(attempts) || 0), 6));
@@ -6615,7 +6621,7 @@ async function deliverBgTask(t: BgTaskFile): Promise<void> {
 		const g0 = guardCtx(bgCtx, (c) => c.isIdle() === true);
 		if (g0.stale) bgCtx = undefined;
 		else if (g0.ok && g0.value === false) {
-			throw new Error("主会话正在跑，等它空闲再投（不排队，避免被 clearQueue 吞掉）");
+			throw new Error(`${DELIVER_BUSY_MSG}，等它空闲再投（不排队，避免被 clearQueue 吞掉）`);
 		}
 	}
 	const text = bgDeliveryText(t);
@@ -6712,13 +6718,24 @@ async function pollBgTasks(): Promise<void> {
 		// 归属校验：只投给派发它的那个主会话；别的会话/实例扫到也不投，避免串台
 		if (!isOwnBgTask(t)) continue;
 		if (deliveredThisRun.has(t.id)) continue; // 本进程已投过（防重试/reload 竞态重复投递）
-		if (t.undelivered) continue; // 自动重试已放弃，等手动
+		// 自动重试已放弃，等手动（手动 forcedDeliver 那一轮要放行）
+		if (t.undelivered && !forcedDeliver.has(t.id)) continue;
 		// ⚠️ 只有「刚结束 + 还没投够次数」的才自动投。
 		//    /reload 会重新 load 扩展 → armBgTimer 又挂一轮 1 秒轮询；没有这两条，
 		//    任何一条没落成 delivered:true 的老卡都会**每次 reload 再投一遍**（还顺带唤起主会话跑一轮）。
 		//    跳过的记录**不删**：面板 / `/agents bg` 仍能看到「未投递」，手动 redeliver 可补。
 		const skipWhy = deliverSkipReason(t, now);
 		if (skipWhy && !forcedDeliver.has(t.id)) {
+			if (!t.undelivered) {
+				// 「永久不再自动投」必须是个**可见的终态**：否则 attempts=3 之后既不投也不标放弃，
+				// 面板永远挂「没回投」，用户看不出它已经不会再试了（issue #5）
+				writeBgTask({
+					...t,
+					undelivered: true,
+					lastError: `自动投递已放弃（${skipWhy === "old" ? "结果太久远" : "重试次数用完"}），手动补投：/agents bg redeliver`,
+				});
+				logEvent("deliver.abandon", { id: t.id, why: skipWhy }, "warn");
+			}
 			if (!skipLoggedOnce.has(t.id)) {
 				skipLoggedOnce.add(t.id);
 				logEvent("deliver.skip", { id: t.id, why: skipWhy });
@@ -6746,23 +6763,33 @@ async function pollBgTasks(): Promise<void> {
 			// 中间不 await 任何东西，别让后面的 markEnd / 看门狗拿着旧快照把 delivered 冲回 false。
 			writeBgTask({ ...t, delivered: true, attempts: attempts + 1, lastAttemptAt: now, lastError: undefined });
 			logEvent("deliver.ok", { id: t.id, attempts: attempts + 1 });
+			// 一次 poll 只投一条：投递成功本身会让主会话起新一轮（isIdle→false），
+			// 同一循环里继续投下一条必然撞「主会话正在跑」→ 白烧 attempts（issue #5 的自我放大路径）
+			break;
 		} catch (e) {
 			const msg = e instanceof Error ? e.message : String(e);
-			// 首次失败就钉住 firstFailAt（之后取最早，不再改）—— 缺了它「多久没发出去」永远算不出来
-			const firstFailAt = t.firstFailAt ?? now;
-			logEvent("deliver.fail", { id: t.id, why: msg, attempts }, "error");
-			// 「投递未生效」这类错放宽到 DELIVER_RETRY_MAX 次（否则 14s 就用完配额 → 一次流式竞态就永久丢）
-			const plan = planDeliverFailure({ attempts, msg, now, firstFailAt });
-			writeBgTask({
-				...t,
-				delivered: false,
-				attempts: plan.attempts,
-				lastAttemptAt: now,
-				firstFailAt,
-				lastError: plan.lastError,
-				// 超时 / 次数用完 → 不再自动重试，但也不静默丢（面板 + /agents bg 能看到 /batch 归档）
-				undelivered: plan.undelivered,
-			});
+			if (isDeliveryBusy(msg)) {
+				// 「主会话在忙」是可恢复状态，**不是投递失败** → 不涨 attempts
+				// （以前边聊边派这种常见用法几秒就把 3 次配额烧光 → 静默永久不投，issue #5）
+				writeBgTask({ ...t, delivered: false, lastAttemptAt: now, lastError: msg });
+				logEvent("deliver.busy", { id: t.id }, "warn");
+			} else {
+				// 首次失败就钉住 firstFailAt（之后取最早，不再改）—— 缺了它「多久没发出去」永远算不出来
+				const firstFailAt = t.firstFailAt ?? now;
+				logEvent("deliver.fail", { id: t.id, why: msg, attempts }, "error");
+				// 「投递未生效」这类错放宽到 DELIVER_RETRY_MAX 次（否则 14s 就用完配额 → 一次流式竞态就永久丢）
+				const plan = planDeliverFailure({ attempts, msg, now, firstFailAt });
+				writeBgTask({
+					...t,
+					delivered: false,
+					attempts: plan.attempts,
+					lastAttemptAt: now,
+					firstFailAt,
+					lastError: plan.lastError,
+					// 超时 / 次数用完 → 不再自动重试，但也不静默丢（面板 + /agents bg 能看到 /batch 归档）
+					undelivered: plan.undelivered,
+				});
+			}
 		} finally {
 			forcedDeliver.delete(t.id); // 手动重投只免一次闸门
 			try {
@@ -6774,18 +6801,32 @@ async function pollBgTasks(): Promise<void> {
 	}
 }
 
-/** 未投递出去的条数（面板提示用）。
+/** 还在自动重试队列里的（!delivered && !undelivered）；只算本对话的 */
+export function pendingBgCount(): number {
+	try {
+		return listBgTasks().filter((t) => t.status !== "running" && !t.delivered && !t.undelivered && isOwnBgTask(t)).length;
+	} catch {
+		return 0;
+	}
+}
+
+/** 已放弃、只能手动补投的（!delivered && undelivered） */
+export function abandonedBgCount(): number {
+	try {
+		return listBgTasks().filter((t) => t.status !== "running" && !t.delivered && !!t.undelivered && isOwnBgTask(t)).length;
+	} catch {
+		return 0;
+	}
+}
+
+/** 未投递出去的条数（面板提示用）= 待投 + 已放弃。
  *
  * ⚠️ 只算**本对话**的：别的会话遗留的小票不该在你这儿刷警告 ——
  * 而且 /agents bg redeliver 本来就只投自己会话的，口径必须一致，
  * 否则会出现「提示有 1 条没回投，点了却说没有可重投的」。
  */
 export function undeliveredBgCount(): number {
-	try {
-		return listBgTasks().filter((t) => t.status !== "running" && !t.delivered && isOwnBgTask(t)).length;
-	} catch {
-		return 0;
-	}
+	return pendingBgCount() + abandonedBgCount();
 }
 
 /**

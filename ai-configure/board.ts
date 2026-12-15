@@ -20,7 +20,7 @@ import { Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { Type } from "typebox";
-import { loadTemplates, runningBgCount, undeliveredBgCount } from "./delegate";
+import { abandonedBgCount, loadTemplates, pendingBgCount, runningBgCount } from "./delegate";
 import { liveJobs as liveJobList } from "./live";
 import { onGateApply } from "./gate";
 import { registerSettings } from "./settings";
@@ -609,9 +609,13 @@ function assistantLines(theme: Theme, w: number = RIGHT_WIDTH): string[] {
 		out.push(` ${t.fg("dim", "  退出 pi 会中止它们")}`);
 	}
 	// 有助理已经跑完、结果却没投回主会话 → 必须看得见（否则你只能干等）
-	const undelivered = undeliveredBgCount();
-	if (undelivered > 0) {
-		out.push(` ${t.fg("warning", `⚠ ${undelivered} 条没回投`)}`);
+	const pending = pendingBgCount();
+	const abandoned = abandonedBgCount();
+	const parts: string[] = [];
+	if (pending > 0) parts.push(`待投 ${pending}`);
+	if (abandoned > 0) parts.push(`已放弃 ${abandoned}（/agents bg redeliver）`);
+	if (parts.length) {
+		out.push(` ${t.fg("warning", `⚠ ${parts.join(" · ")}`)}`);
 	}
 	return out;
 }

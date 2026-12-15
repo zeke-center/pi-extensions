@@ -26,7 +26,7 @@ const PLUGIN_VERSION = (() => {
 	}
 })();
 import { boardSnapshot, computeMcp } from "./board";
-import { loadTemplates, undeliveredBgCount } from "./delegate";
+import { abandonedBgCount, loadTemplates, pendingBgCount } from "./delegate";
 import { formatHerdrDiagnostic, herdrStatus, paneList, readUiConfig, resolveUiMode, type HerdrDiagInput } from "./herdr";
 import { healthReport } from "./health";
 import { liveJobs } from "./live";
@@ -89,7 +89,7 @@ export function showDoctor(ctx: ExtensionContext): void {
 	} catch (e) {
 		L.push(`- ❌ 模板读取失败：${e instanceof Error ? e.message : String(e)}`);
 	}
-	L.push(`- 未回投：${undeliveredBgCount()}`);
+	L.push(`- 未回投：待投 ${pendingBgCount()} · 已放弃 ${abandonedBgCount()}`);
 	L.push(`- 运行中子进程：${liveJobs().filter((j) => j.status === "running").length}`);
 	L.push(`- 子代理面板：${panelMode()}`);
 	// 分屏为什么没生效 / Router 提示词到底读的哪份 —— 都摊开（全部 try/catch，绝不抛）
