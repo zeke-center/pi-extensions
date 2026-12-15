@@ -172,6 +172,13 @@ export function configConflicts(tpl: { mcp: string[]; perms: WorkerPermissions }
 			text: "exec=cmds 但白名单是空的 = 什么命令都不能跑。要么写命令，要么改成 none",
 		});
 	}
+	const inherit = (tpl.mcp ?? []).some((n) => n.toLowerCase() === "inherit");
+	if (inherit && (tpl.perms.fs === "read" || tpl.perms.exec === "none")) {
+		out.push({
+			code: "mcp-inherit-readonly",
+			text: "只读权限不约束 MCP 工具：mcp: inherit 会把主会话全部 MCP（可能含可写库/SSH）原样给 Worker。要真只读就别用 inherit，改成白名单只列需要的",
+		});
+	}
 	return out;
 }
 

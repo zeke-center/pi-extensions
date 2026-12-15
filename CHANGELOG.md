@@ -2,6 +2,17 @@
 
 格式要求：每个版本用 `## x.y.z` 开头（pi 靠它解析，用于更新后显示「Extension Updates」）。
 
+## 2.10.10
+
+**修复：`superagent.enabled=false` 时助理的 fs/exec/net 权限静默失效（issue #6）**
+
+- 根因：权限的两层强制都挂在 `superagentEnabled()` 上 —— L2 权限声明（`permissionRule`）只在 Super Agent 开着时注入，L3 守卫安装（`installGuard`）也只在开着时执行。关了 superagent，模板里写的 `perms` 全是装饰性的，而 `PERM_DEFAULTS` 又是 `read/none/none` → 面板显示只读、实际全权限，显示与实际完全相反。
+- 修法：
+  - 权限强制与 `superagent.enabled` 开关彻底脱钩：L2 声明始终注入、L3 守卫始终安装（开关只管主会话是不是 Router）。
+  - `configConflicts()` 新增 `mcp-inherit-readonly` 提示：`mcp: inherit` + 只读（`fs=read` 或 `exec=none`）时提醒只读权限不约束 MCP 工具（只提示不拦）。
+  - `superagent.enabled` 面板 desc 说清「只管主会话 Router，不管 Worker 权限」；模板注释文案改为「权限（始终生效）」。
+  - `scripts/unit.mjs` 新增静态必红断言（L2/L3 无 `superagentEnabled()` 门禁）+ `installGuard` 真跑 + `permissionRule(PERM_DEFAULTS)` 文案 + `mcp-inherit-readonly` 命中/不命中套件。
+
 ## 2.10.9
 
 **修复：未回投的后台任务永久堆积（issue #5）**

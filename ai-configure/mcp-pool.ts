@@ -448,7 +448,7 @@ export function buildShadow(
  *   <影子>/guard-config.json     { cwd, pluginDir, protectedPaths }
  *   <影子>/extensions/guard-entry.ts + perm-guard.ts   （pi 会自动发现 extensions/*.ts）
  *
- * 只在 Super Agent 模式开着时调用；关着就什么都不做（保持老的全权限行为）。
+ * 始终调用（权限强制与 Super Agent 开关无关，issue #6）；关着 superagent 也照样装。
  * 返回写失败原因（非空也不致命：守卫缺失 = 退回老行为，别把派活搞挂）。
  */
 export function installGuard(

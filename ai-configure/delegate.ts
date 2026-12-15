@@ -55,7 +55,6 @@ import {
 	reportRule,
 	resolveMaxTurns,
 	setRouterSession,
-	superagentEnabled,
 	turnAction,
 	type RouterMode,
 	type WorkerReport,
@@ -3889,7 +3888,7 @@ async function runAssistant(tpl: Template, task: string, opt: RunOptions): Promi
 		deadlineRule(Math.round(opt.timeoutMs / 1000), opt.resumed),
 		turnRule(maxTurns), // 开场就把轮数上限告诉它（worker 不知道自己在烧额度）
 		reportRule(), // Super Agent 开着时要求结构化回执（关着就是空串，等于没加）
-		superagentEnabled() ? permissionRule(tpl.perms, tpl.cwd) : "", // L2：先告诉它边界，别让它靠试
+		permissionRule(tpl.perms, tpl.cwd), // L2：先告诉它边界，别让它靠试（权限边界与 Super Agent 开关无关，始终注入）
 	]
 		.filter(Boolean)
 		.join("\n\n");
@@ -7303,11 +7302,10 @@ return {
 					// 每次派发一个独立影子目录：同一个助理并发派发不再互相覆盖 mcp.json
 					runSuffix: Math.random().toString(36).slice(2, 8),
 				});
-				// L3 兜底：把守卫放进影子目录（**只在 Super Agent 模式开着时**；关着 = 保持老的全权限行为）。
+				// L3 兜底：把守卫放进影子目录（**始终安装**）。权限强制与 Super Agent 开关无关 ——
+				// `superagent.enabled` 只管主会话 Router 收窄，不该管 Worker 权限强制（issue #6）。
 				// 装失败也不拦派活（fail-open）：没装成 = 退回老行为，比把活卡死好。
-				if (superagentEnabled()) {
-					installGuard(shadow.dir, { perms: tpl.perms, cwd: tpl.cwd, pluginDir: EXT_DIR });
-				}
+				installGuard(shadow.dir, { perms: tpl.perms, cwd: tpl.cwd, pluginDir: EXT_DIR });
 				// 关键配置没写成功 → 直接拒绝启动（否则可能挂着错的 MCP 还假装在干活）
 				if (shadow.errors.length) {
 logEvent("dispatch.reject", { assistant: tpl.key, why: "shadow_build_failed", errs: shadow.errors }, "warn");

@@ -996,7 +996,8 @@ function registerSuperAgentSettings(): void {
 				"分工：**主会话 = Router**（跟你对话、决定派谁、验收结果，不亲自干活）；" +
 				"**助理 = Worker**（各自独立上下文，只做被派的那一件，干完交证据）。\n\n" +
 				"优先级：本会话 > 本项目 > 这里。\n" +
-				"开着时主会话的工具会被「Router 能力」那一行收窄。",
+				"开着时主会话的工具会被「Router 能力」那一行收窄。\n\n" +
+				"⚠ 这个开关只管主会话是否为 Router，**不管 Worker 的权限** —— 助理的 fs/exec/net 权限始终生效。",
 			kind: "bool",
 			def: DEFAULTS.global,
 			get: () => readGlobalLayer(),

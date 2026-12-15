@@ -2595,7 +2595,15 @@ allOk =
 		'ok("影子：cutoff 极大时不误删", reapStaleShadowDirs(365 * 24 * 60 * 60 * 1000) === 0 && existsSync(s3.dir));',
 		"const removed = reapStaleShadowDirs(-1);",
 		'ok("影子：cutoff 为负时全部回收", removed >= 3 && !existsSync(s1.dir) && !existsSync(s2.dir));',
-	], { PI_CODING_AGENT_DIR: join(tmp, "agent-mcp") }) && allOk;
+		// issue #6：installGuard 无条件安装（默认只读权限也要落盘）
+		'const gdir = join(getAgentDir(), "guard-install-issue6");',
+		'mkdirSync(gdir, { recursive: true });',
+		'const GD = { fs: "read", paths: [], exec: "none", cmds: [], net: "none" };',
+		'const gerrs = installGuard(gdir, { perms: GD, cwd: gdir, pluginDir: process.env.PI_UT_EXT });',
+		'ok("守卫安装：无报错", gerrs.length === 0);',
+		'ok("守卫安装：permissions.json + guard-config.json 都写出来了", existsSync(join(gdir, "permissions.json")) && existsSync(join(gdir, "guard-config.json")));',
+		'ok("守卫安装：permissions.json 里 fs === read（默认只读）", JSON.parse(readFileSync(join(gdir, "permissions.json"), "utf8")).fs === "read");',
+	], { PI_CODING_AGENT_DIR: join(tmp, "agent-mcp"), PI_UT_EXT: ext }) && allOk;
 
 // ---------- 套件：gate（会话级停用闸门） ----------
 bundle("gate.ts", "gate.mjs");
@@ -2936,6 +2944,15 @@ allOk =
 			'ok("预设：reader 只读不跑", PERM_PRESETS.reader.fs === "read" && PERM_PRESETS.reader.exec === "none");',
 			'ok("声明判定：写了任意一项就算显式", permsDeclared({ fs: "read" }) === true && permsDeclared({}) === false);',
 			'ok("枚举互转：中文 ↔ 真实值", fromLabel(FS_KEYS, FS_OPTIONS, toLabel(FS_KEYS, FS_OPTIONS, "write")) === "write");',
+			// issue #6：声明文案（始终注入）
+			'const rdRule = permissionRule(PERM_DEFAULTS, "/x");',
+			'ok("声明（PERM_DEFAULTS）：含「只读」", rdRule.includes("只读"));',
+			'ok("声明（PERM_DEFAULTS）：含「不能执行命令」", rdRule.includes("不能执行命令"));',
+			'ok("声明（PERM_DEFAULTS）：含「不可用」", rdRule.includes("不可用"));',
+			'const inhRd = configConflicts({ mcp: ["inherit"], perms: PERM_PRESETS.reader });',
+			'ok("矛盾：mcp=inherit + 只读 → 检出 mcp-inherit-readonly", inhRd.some((x) => x.code === "mcp-inherit-readonly"));',
+			'const inhDev = configConflicts({ mcp: ["inherit"], perms: PERM_PRESETS.dev });',
+			'ok("不提示：mcp=inherit + dev（可写/可执行）→ 无 mcp-inherit-readonly", !inhDev.some((x) => x.code === "mcp-inherit-readonly"));',
 		],
 		{ PI_CODING_AGENT_DIR: join(tmp, "agent-perms") },
 	) && allOk;
@@ -3642,6 +3659,24 @@ allOk =
 	} else {
 		allOk = false;
 		console.log("FAIL  静态：Herdr 分屏缺 → " + bad.join(", "));
+	}
+}
+
+// issue #6（必红）：Worker 权限强制不许再挂在 superagentEnabled() 上
+{
+	const delegateSrc6 = readFileSync(join(ext, "delegate.ts"), "utf8");
+	const gateL2 = /superagentEnabled\(\)\s*\?\s*permissionRule\(tpl\.perms/.test(delegateSrc6);
+	const gateL3 = /if\s*\(\s*superagentEnabled\(\)\s*\)\s*\{\s*installGuard\(shadow\.dir/.test(delegateSrc6);
+	const checks6 = {
+		"L2 权限声明无 superagentEnabled 门禁（始终注入）": !gateL2 && /permissionRule\(tpl\.perms, tpl\.cwd\),/.test(delegateSrc6),
+		"L3 守卫强制无 if (superagentEnabled()) 包裹（始终安装）": !gateL3 && /installGuard\(shadow\.dir, \{ perms: tpl\.perms, cwd: tpl\.cwd, pluginDir: EXT_DIR \}\);/.test(delegateSrc6),
+	};
+	const bad6 = Object.entries(checks6).filter(([, v]) => v !== true).map(([k]) => k);
+	if (bad6.length === 0) {
+		console.log("PASS  静态：issue #6（Worker 权限强制与 superagent 开关脱钩）");
+	} else {
+		allOk = false;
+		console.log("FAIL  静态：issue #6 未修 → " + bad6.join(", "));
 	}
 }
 if (!allOk) console.log(String.fromCharCode(10) + "❌ 静态检查失败");
