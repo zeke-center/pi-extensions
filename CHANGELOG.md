@@ -2,6 +2,14 @@
 
 格式要求：每个版本用 `## x.y.z` 开头（pi 靠它解析，用于更新后显示「Extension Updates」）。
 
+## 2.10.14
+
+**修复：git_read 增加超时、取消与进程树清理，避免异常 Git 永久 pending（issue #10）**
+
+- runGit 默认 20s 超时（timeoutMs / PI_GIT_READ_TIMEOUT_MS，夹在 1s~120s），透传 AbortSignal，超时/取消时清理整棵进程树并硬兜底结算。
+- 一次性 settleOnce 守卫，error/close/timeout/abort 结果互斥只结算一次；输出截断上限不变，只读白名单未动。
+- 单测新增 issue #10 生命周期可靠性套件（24 项）。
+
 ## 2.10.13
 
 **修复：后台回投轮询与计数改用异步 `.bg` 共享索引，不再每秒同步全量扫描（issue #9）**
