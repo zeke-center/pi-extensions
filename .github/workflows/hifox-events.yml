@@ -2,7 +2,7 @@ name: HiFox 事件触发
 
 # 事件 → HiFox 自动化 webhook 路由：
 #   A 迭代修复：新 issue opened / label 变 hifox:待修复 / hifox:需信息 的 issue 有新评论
-#   B 复核：   label 变 hifox:待审核 / label 变 hifox:已批准 / 评论含「批准发版」或「打回」
+#   B 复核：   label 变 hifox:待审核 / 评论含「打回」（批准不触发任何 automation；03:00 发版自己收单）
 on:
   issues:
     types: [opened, labeled]
@@ -42,8 +42,8 @@ jobs:
     runs-on: ubuntu-latest
     if: |
       (github.event_name == 'workflow_dispatch' && inputs.target == 'b') ||
-      (github.event_name == 'issues' && github.event.action == 'labeled' && (github.event.label.name == 'hifox:待审核' || github.event.label.name == 'hifox:已批准')) ||
-      (github.event_name == 'issue_comment' && (contains(github.event.comment.body, '批准发版') || contains(github.event.comment.body, '打回')))
+      (github.event_name == 'issues' && github.event.action == 'labeled' && github.event.label.name == 'hifox:待审核') ||
+      (github.event_name == 'issue_comment' && contains(github.event.comment.body, '打回'))
     steps:
       - name: POST HiFox (B)
         env:
