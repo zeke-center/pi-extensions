@@ -38,6 +38,7 @@
 import { getAgentDir, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readdir as fspReaddir, readFile as fspReadFile, stat as fspStat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -4931,11 +4932,14 @@ function bgRoot(): string {
 	}
 	return d;
 }
+function bgTaskFileName(id: string): string {
+	return `${id.replace(/[:*?"<>|]/g, "_")}.json`;
+}
 function bgFile(id: string): string {
 	// id 里可能带 `:`（批量实时短卡 = `<batchId>:item:<seq>`），而 Windows 文件名不允许 `:`
 	// → 写盘会 EINVAL 被丢掉。这里统一换成 `_`（只在文件名上换，JSON 里的 id 保持原样）。
 	// 注意：文件路径**只能**从这里拼，读写两边用同一个函数才保证对得上。
-	return join(bgRoot(), `${id.replace(/[:*?"<>|]/g, "_")}.json`);
+	return join(bgRoot(), bgTaskFileName(id));
 }
 /**
  * 写一条后台任务记账。
@@ -4949,6 +4953,7 @@ function writeBgTask(t: BgTaskNext): BgTaskFile | undefined {
 	try {
 		const merged = mergeBgTask(readBgTask(t.id), t);
 		writeFileSync(bgFile(t.id), JSON.stringify(merged, null, 2), "utf8");
+		bgIndexSetLocal(merged);
 		invalidateBgCounts();
 		return merged;
 	} catch {
@@ -4978,6 +4983,128 @@ function listBgTasks(dir: string = bgRoot()): BgTaskFile[] {
 		return [];
 	}
 }
+/**
+ * `.bg` 异步共享索引（issue #9）。
+ *
+ * 为什么要有：`pollBgTasks()` 每秒一次、`bgCountSnapshot()` 缓存失效后，以前都直接
+ * `listBgTasks()` —— `readdirSync` + 每个 `.json` 一次 `readFileSync` + `JSON.parse`，
+ * 全跑在 Pi 主进程事件循环里。文件一多（几百条 .bg）就会周期性卡输入/TUI。
+ *
+ * 规则：
+ *   - 扫描全走 `fs/promises`（readdir/stat/read），不碰任何同步文件 API；
+ *   - 用 `mtimeMs + size` 判定变化：**未变化的文件直接复用上次解析好的对象**（不重复 JSON.parse）；
+ *   - 单文件 stat/read/parse 失败只跳过它自己（损坏、半写、删除中不影响别的任务）；
+ *   - 单次扫描并发上限 8 个文件操作；
+ *   - 本地 `writeBgTask` / 回收删除会同步更新内存索引并推进代次 `bgIndexGen`：
+ *     进行中的旧扫描发现代次变了就**整批丢弃**，绝不拿旧结果覆盖新状态；
+ *   - 索引存全量任务、owner/session 过滤仍在读取时做（`isOwnBgTask` / `countBgTasks`），
+ *     换会话不会串投；
+ *   - 启动清理 / `/agents bg` 手动诊断等明确要实时磁盘状态的路径继续用 `listBgTasks()` 同步实现。
+ */
+type BgIndexEntry = { mtimeMs: number; size: number; task: BgTaskFile };
+const BG_INDEX_CONCURRENCY = 8;
+let bgIndexRoot: string | undefined;
+let bgIndexEntries = new Map<string, BgIndexEntry>();
+let bgIndexGen = 0;
+let bgIndexInflight: Promise<void> | undefined;
+
+function bgIndexResetIfRootChanged(): void {
+	const root = bgRoot();
+	if (bgIndexRoot !== root) {
+		bgIndexRoot = root;
+		bgIndexEntries = new Map();
+		bgIndexGen++;
+	}
+}
+
+/** 当前内存索引里的全部后台任务（同步、0 IO；调用方自行做会话归属过滤） */
+function bgIndexTasks(): BgTaskFile[] {
+	bgIndexResetIfRootChanged();
+	return [...bgIndexEntries.values()].map((e) => e.task);
+}
+
+/** 本地写盘后立刻把最新对象放进索引；mtimeMs=-1 让下一次扫描重新读一次确认 */
+function bgIndexSetLocal(task: BgTaskFile): void {
+	bgIndexResetIfRootChanged();
+	bgIndexEntries.set(bgTaskFileName(task.id), { mtimeMs: -1, size: -1, task });
+	bgIndexGen++;
+}
+
+/** 本地删掉一条记录后从索引剔除（老扫描作废） */
+function bgIndexForget(id: string): void {
+	bgIndexResetIfRootChanged();
+	if (bgIndexEntries.delete(bgTaskFileName(id))) bgIndexGen++;
+}
+
+/** 异步刷新 `.bg` 索引；同一时刻只跑一轮扫描（并发调用共用同一个 Promise） */
+function refreshBgIndex(): Promise<void> {
+	bgIndexResetIfRootChanged();
+	if (bgIndexInflight) return bgIndexInflight;
+	const root = bgIndexRoot!;
+	const gen = bgIndexGen;
+	const prev = bgIndexEntries;
+	const p = (async () => {
+		try {
+			let names: string[];
+			try {
+				names = (await fspReaddir(root)).filter((f) => f.endsWith(".json"));
+			} catch {
+				names = [];
+			}
+			const entries: (BgIndexEntry | undefined)[] = new Array(names.length);
+			let cursor = 0;
+			const worker = async (): Promise<void> => {
+				while (cursor < names.length) {
+					const i = cursor++;
+					const name = names[i];
+					try {
+						const st = await fspStat(join(root, name));
+						if (!st.isFile()) continue;
+						const old = prev.get(name);
+						if (old && old.mtimeMs >= 0 && old.mtimeMs === st.mtimeMs && old.size === st.size) {
+							entries[i] = old; // 未变化 → 复用已解析对象，不重复读/parse
+							continue;
+						}
+						const raw = await fspReadFile(join(root, name), "utf8");
+						let task: BgTaskFile;
+						try {
+							task = JSON.parse(stripBom(raw)) as BgTaskFile;
+						} catch {
+							continue; // 半写/损坏：跳过这一条
+						}
+						if (!task || typeof task !== "object") continue;
+						entries[i] = { mtimeMs: st.mtimeMs, size: st.size, task };
+					} catch {
+						/* stat/read 失败（删除中/权限等）：跳过这一条，不影响别的任务 */
+					}
+				}
+			};
+			const workers = Math.min(BG_INDEX_CONCURRENCY, Math.max(1, names.length));
+			await Promise.all(Array.from({ length: workers }, () => worker()));
+			// 扫描期间本地有写入/删除/换目录 → 旧结果整批丢弃，绝不覆盖新状态
+			if (gen !== bgIndexGen || root !== bgIndexRoot) return;
+			const next = new Map<string, BgIndexEntry>();
+			let changed = false;
+			for (let i = 0; i < entries.length; i++) {
+				const entry = entries[i];
+				if (!entry) continue;
+				next.set(names[i], entry);
+				const old = prev.get(names[i]);
+				if (!old || old.task !== entry.task) changed = true;
+			}
+			if (next.size !== prev.size) changed = true;
+			bgIndexEntries = next;
+			if (changed) invalidateBgCounts();
+		} catch {
+			/* 整轮扫描失败：保留旧索引，下一秒再试 */
+		} finally {
+			bgIndexInflight = undefined;
+		}
+	})();
+	bgIndexInflight = p;
+	return p;
+}
+
 function outcomeToStatus(o: Outcome): BgTaskFile["status"] {
 	switch (o) {
 		case "done": return "done";
@@ -6295,6 +6422,10 @@ function armBgTimer(): void {
 			/* 单轮出错别把进程干挂 */
 		});
 	}, 1000);
+	// 异步预热一次索引（不阻塞启动；之后每秒 poll 会持续刷新）
+	void refreshBgIndex().catch(() => {
+		/* 预热失败下一秒再试 */
+	});
 }
 
 /** 本实例当前所在的主会话身份（session_start 与每次派活时刷新）。
@@ -6311,6 +6442,9 @@ function rememberCurrentSession(ctx: ExtensionContext): void {
 		/* 拿不到就算了 */
 	}
 	invalidateBgCounts();
+	void refreshBgIndex().catch(() => {
+		/* 换会话后后台刷新索引，失败也无妨 */
+	});
 }
 
 /** 这条后台结果是不是本会话派发的？
@@ -6722,6 +6856,8 @@ async function pollBgTasks(): Promise<void> {
 	if (!apiRef) return;
 	// 停用态：一条也不投（小票保留，/ai-ext on 后 armBgTimer 会接着投）
 	if (isExtDisabled()) return;
+	// 先异步刷新 .bg 索引：readdir/stat 全异步、未变化文件复用已解析对象（issue #9）
+	await refreshBgIndex();
 	// 主会话在跑就先不认领，等它空闲（agent_settled / 下一秒轮询会再来）
 	// ⚠️ bgCtx 是缓存的主会话 ctx：会话一替换（new/switch/fork/reload）它就连 isIdle() 都不让读，
 	//    这里每秒轮询会一直失败 → 统一走 guardCtx，命中 stale 就清掉等新的 session_start。
@@ -6737,7 +6873,7 @@ async function pollBgTasks(): Promise<void> {
 	// 主会话空闲（或 ctx 还没就绪）→ 之前那笔「在排队」的账可以清了
 	bgBusySkip = undefined;
 	const now = Date.now();
-	for (const t of listBgTasks()) {
+	for (const t of bgIndexTasks()) {
 		if (t.status === "running" || t.delivered) continue;
 		// 归属校验：只投给派发它的那个主会话；别的会话/实例扫到也不投，避免串台
 		if (!isOwnBgTask(t)) continue;
@@ -6866,7 +7002,8 @@ export function bgCountSnapshot(): { pending: number; abandoned: number } {
 	}
 	let r = { pending: 0, abandoned: 0 };
 	try {
-		r = countBgTasks(listBgTasks());
+		// issue #9：只读内存里的异步索引（0 同步磁盘访问），由 pollBgTasks / 本地写盘维护
+		r = countBgTasks(bgIndexTasks());
 	} catch {
 		/* 读不到就 0 */
 	}
@@ -6959,6 +7096,7 @@ export function reapDeliveredBgTasks(now: number = Date.now(), dir: string = bgR
 		try {
 			rmSync(file, { force: true });
 			rmSync(`${file}.claim`, { force: true }); // 顺手清可能残留的「认领」锁
+			if (dir === bgRoot()) bgIndexForget(t.id);
 			n++;
 		} catch {
 			/* 删不掉就算了，下次启动再试 */
