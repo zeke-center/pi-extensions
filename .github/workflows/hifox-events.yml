@@ -1,0 +1,58 @@
+name: HiFox 事件触发
+
+# 事件 → HiFox 自动化 webhook 路由：
+#   A 迭代修复：新 issue opened / label 变 hifox:待修复 / hifox:需信息 的 issue 有新评论
+#   B 复核：   label 变 hifox:待审核 / label 变 hifox:已批准 / 评论含「批准发版」或「打回」
+on:
+  issues:
+    types: [opened, labeled]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "手动测试：触发哪个 Agent（a=迭代修复，b=复核）"
+        type: choice
+        options: [a, b]
+        default: a
+
+permissions: {}
+
+jobs:
+  notify-a:
+    runs-on: ubuntu-latest
+    if: |
+      (github.event_name == 'workflow_dispatch' && inputs.target == 'a') ||
+      (github.event_name == 'issues' && (github.event.action == 'opened' || (github.event.action == 'labeled' && github.event.label.name == 'hifox:待修复'))) ||
+      (github.event_name == 'issue_comment' && contains(github.event.issue.labels.*.name, 'hifox:需信息'))
+    steps:
+      - name: POST HiFox (A)
+        env:
+          URL: ${{ secrets.HIFOX_WEBHOOK_URL }}
+          EV: ${{ github.event_name }}.${{ github.event.action }}
+          NUM: ${{ github.event.issue.number }}
+          REF: ${{ github.event.label.name || github.event.comment.html_url || '' }}
+        run: |
+          set -euo pipefail
+          payload=$(jq -n --arg ev "${EV:-}" --arg n "${NUM:-}" --arg r "${REF:-}" --arg src "github-actions" '{source:$src, event:$ev, issue_number:$n, ref:$r}')
+          echo "payload: $payload"
+          curl -sS -X POST "$URL" -H "Content-Type: application/json" --data-binary "$payload" -w "\nHTTP %{http_code}\n"
+
+  notify-b:
+    runs-on: ubuntu-latest
+    if: |
+      (github.event_name == 'workflow_dispatch' && inputs.target == 'b') ||
+      (github.event_name == 'issues' && github.event.action == 'labeled' && (github.event.label.name == 'hifox:待审核' || github.event.label.name == 'hifox:已批准')) ||
+      (github.event_name == 'issue_comment' && (contains(github.event.comment.body, '批准发版') || contains(github.event.comment.body, '打回')))
+    steps:
+      - name: POST HiFox (B)
+        env:
+          URL: ${{ secrets.HIFOX_WEBHOOK_URL_B }}
+          EV: ${{ github.event_name }}.${{ github.event.action }}
+          NUM: ${{ github.event.issue.number }}
+          REF: ${{ github.event.label.name || github.event.comment.html_url || '' }}
+        run: |
+          set -euo pipefail
+          payload=$(jq -n --arg ev "${EV:-}" --arg n "${NUM:-}" --arg r "${REF:-}" --arg src "github-actions" '{source:$src, event:$ev, issue_number:$n, ref:$r}')
+          echo "payload: $payload"
+          curl -sS -X POST "$URL" -H "Content-Type: application/json" --data-binary "$payload" -w "\nHTTP %{http_code}\n"
