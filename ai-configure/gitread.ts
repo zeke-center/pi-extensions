@@ -20,7 +20,7 @@
  * · 不接受任意 flag（只认一小份白名单：--stat/--name-only/-n/--oneline 等）
  * · 输出有上限（默认 20k 字符），超出截断并提示用 --stat 之类手段缩小
  */
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { logEvent } from "./log";
@@ -39,6 +39,20 @@ const ALLOWED_FLAGS: Record<Sub, string[]> = {
 };
 
 const MAX_OUT = 20_000;
+const STDERR_MAX = 4_000;
+
+/** 超时：默认 20s，调用级可配置，但夹在安全范围 [1s, 120s]（防 0/负数/无限等） */
+const DEFAULT_TIMEOUT_MS = 20_000;
+const MIN_TIMEOUT_MS = 1_000;
+const MAX_TIMEOUT_MS = 120_000;
+/** 杀掉 git 后等 close 的宽限；kill 失败/子进程僵住时到点硬结算，绝不永久 pending */
+const KILL_GRACE_MS = 1_500;
+
+function resolveTimeoutMs(v?: number): number {
+	const env = Number(process.env.PI_GIT_READ_TIMEOUT_MS);
+	const raw = typeof v === "number" && Number.isFinite(v) && v > 0 ? v : Number.isFinite(env) && env > 0 ? env : DEFAULT_TIMEOUT_MS;
+	return Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, Math.floor(raw)));
+}
 
 const GitReadParams = Type.Object({
 	sub: Type.Union(
@@ -52,34 +66,169 @@ const GitReadParams = Type.Object({
 		}),
 	),
 	cwd: Type.Optional(Type.String({ description: "在哪个仓库执行（默认当前会话目录）" })),
+	timeoutMs: Type.Optional(
+		Type.Number({ description: "超时毫秒（默认 20000，安全范围 1000~120000；异常仓库卡住时不必无限等）" }),
+	),
 });
 
 interface RunOut {
 	code: number | null;
 	stdout: string;
 	stderr: string;
+	timedOut?: boolean;
+	aborted?: boolean;
 }
 
-/** 跑 git（参数数组，无 shell） */
-function runGit(args: string[], cwd: string): Promise<RunOut> {
+interface RunOpts {
+	timeoutMs?: number;
+	signal?: AbortSignal;
+	/** 仅内部/测试注入：默认 "git"（工具层永远用默认值） */
+	bin?: string;
+	prefixArgs?: string[];
+	killGraceMs?: number;
+}
+
+/** 杀掉一整棵进程树：Windows 用 taskkill /T，POSIX 杀进程组（spawn 时 detached 当组长）。 */
+function killTree(child: ChildProcess | undefined): void {
+	const pid = child?.pid;
+	if (pid == null) return;
+	if (process.platform === "win32") {
+		try {
+			const k = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+			k.on("error", () => {
+				/* ignore */
+			});
+		} catch {
+			/* ignore */
+		}
+	} else {
+		try {
+			process.kill(-pid, "SIGKILL");
+		} catch {
+			/* ignore */
+		}
+	}
+	try {
+		child?.kill("SIGKILL");
+	} catch {
+		/* ignore */
+	}
+}
+
+/** 把错误说明追加到 stderr 尾部并保持在 STDERR_MAX 以内 */
+function withNote(err: string, note: string): string {
+	const t = err.trim();
+	const merged = t ? t + "\n" + note : note;
+	return merged.length > STDERR_MAX ? merged.slice(-STDERR_MAX) : merged;
+}
+
+/** 跑 git（参数数组，无 shell）。超时/取消会杀进程树，且 Promise 只结算一次。 */
+function runGit(args: string[], cwd: string, opts: RunOpts = {}): Promise<RunOut> {
+	const timeoutMs = resolveTimeoutMs(opts.timeoutMs);
+	const killGraceMs = Math.max(50, opts.killGraceMs ?? KILL_GRACE_MS);
+	const signal = opts.signal;
 	return new Promise((done) => {
 		let out = "";
 		let err = "";
-		let child;
+		let timedOut = false;
+		let aborted = false;
+		let settled = false;
+		let child: ChildProcess | undefined;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let hardTimer: ReturnType<typeof setTimeout> | undefined;
+
+		const onAbort = () => terminate("abort");
+		const cleanup = () => {
+			if (timer) clearTimeout(timer);
+			if (hardTimer) clearTimeout(hardTimer);
+			timer = undefined;
+			hardTimer = undefined;
+			try {
+				signal?.removeEventListener("abort", onAbort);
+			} catch {
+				/* ignore */
+			}
+		};
+		/** 一次性结算守卫：error / close / timeout / abort 谁先到谁算数，只结算一次 */
+		const settleOnce = (r: RunOut) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			done(r);
+		};
+		const finish = (code: number | null) => {
+			if (timedOut) {
+				settleOnce({
+					code: null,
+					stdout: out,
+					stderr: withNote(err, `git 超时（${timeoutMs}ms），已终止进程树（timeout）`),
+					timedOut: true,
+					aborted: false,
+				});
+			} else if (aborted) {
+				settleOnce({
+					code: null,
+					stdout: out,
+					stderr: withNote(err, "git 已取消（aborted）"),
+					timedOut: false,
+					aborted: true,
+				});
+			} else {
+				settleOnce({ code, stdout: out, stderr: err, timedOut: false, aborted: false });
+			}
+		};
+		function terminate(why: "timeout" | "abort") {
+			if (settled) return;
+			if (why === "timeout") timedOut = true;
+			else aborted = true;
+			killTree(child);
+			// 先杀再等 close；kill 失败/子进程僵住时硬兜底，绝不永久 pending
+			if (!hardTimer) hardTimer = setTimeout(() => finish(null), killGraceMs);
+		}
+
+		if (signal?.aborted) {
+			aborted = true;
+			settleOnce({ code: null, stdout: "", stderr: "git 已取消（aborted）", timedOut: false, aborted: true });
+			return;
+		}
 		try {
-			child = spawn("git", args, { cwd, windowsHide: true, shell: false });
+			child = spawn(opts.bin ?? "git", [...(opts.prefixArgs ?? []), ...args], {
+				cwd,
+				windowsHide: true,
+				shell: false,
+				detached: process.platform !== "win32",
+			});
 		} catch (e) {
-			done({ code: null, stdout: "", stderr: e instanceof Error ? e.message : String(e) });
+			settleOnce({ code: null, stdout: "", stderr: e instanceof Error ? e.message : String(e), timedOut: false, aborted: false });
 			return;
 		}
 		child.stdout?.on("data", (b: Buffer) => {
-			if (out.length < MAX_OUT) out += b.toString("utf8");
+			if (out.length >= MAX_OUT) return; // 超限后继续消费数据（不阻塞子进程），但不再增长
+			out += b.toString("utf8").slice(0, MAX_OUT - out.length);
 		});
 		child.stderr?.on("data", (b: Buffer) => {
-			if (err.length < 4000) err += b.toString("utf8");
+			if (err.length >= STDERR_MAX) return;
+			err += b.toString("utf8").slice(0, STDERR_MAX - err.length);
 		});
-		child.on("error", (e) => done({ code: null, stdout: out, stderr: err + String(e) }));
-		child.on("close", (code) => done({ code, stdout: out, stderr: err }));
+		child.on("error", (e) => {
+			if (settled) return;
+			const msg = e instanceof Error ? e.message : String(e);
+			const text = err ? err + "\n" + msg : msg;
+			settleOnce({
+				code: null,
+				stdout: out,
+				stderr: text.length > STDERR_MAX ? text.slice(-STDERR_MAX) : text,
+				timedOut,
+				aborted,
+			});
+		});
+		child.on("close", (code) => finish(code));
+		try {
+			signal?.addEventListener("abort", onAbort, { once: true });
+		} catch {
+			/* ignore */
+		}
+		timer = setTimeout(() => terminate("timeout"), timeoutMs);
 	});
 }
 
@@ -108,8 +257,9 @@ export function setupGitRead(api: ExtensionAPI): void {
 
 		async execute(
 			_toolCallId: string,
-			params: { sub: Sub; args?: string[]; cwd?: string },
-			_args: unknown,
+			params: { sub: Sub; args?: string[]; cwd?: string; timeoutMs?: number },
+			signal: AbortSignal | undefined,
+			_onUpdate: unknown,
 			ctx: ExtensionContext,
 		): Promise<{ content: { type: "text"; text: string }[]; isError?: boolean }> {
 			const sub = params.sub;
@@ -145,10 +295,29 @@ export function setupGitRead(api: ExtensionAPI): void {
 				}
 			}
 
-			const cwd = params.cwd?.trim() || ctx.sessionManager?.getCwd?.() || process.cwd();
-			const r = await runGit([sub, ...extra], cwd);
+			const cwd = params.cwd?.trim() || ctx?.sessionManager?.getCwd?.() || process.cwd();
+			const timeoutMs = resolveTimeoutMs(params.timeoutMs);
+			const r = await runGit([sub, ...extra], cwd, { signal, timeoutMs });
 			const body = (r.stdout || "").trim();
 			const errText = (r.stderr || "").trim();
+			if (r.timedOut) {
+				logEvent("tool.error", { tool: "git_read", why: "timeout", sub, ms: timeoutMs }, "warn");
+				return {
+					content: [
+						{
+							type: "text",
+							text: `git ${sub} 超时（${timeoutMs}ms），已终止进程树（timeout）。可重试或缩小范围（如 --stat）；仍超时说明仓库/磁盘卡住。${errText ? "\n" + errText : ""}`,
+						},
+					],
+					isError: true,
+				};
+			}
+			if (r.aborted) {
+				return {
+					content: [{ type: "text", text: `git ${sub} 已取消（aborted）。` }],
+					isError: true,
+				};
+			}
 			if (r.code !== 0 && !body) {
 				return {
 					content: [{ type: "text", text: `git ${sub} 失败（exit ${r.code ?? "?"}）：${errText || "(没有输出)"}` }],
