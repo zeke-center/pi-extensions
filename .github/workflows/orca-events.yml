@@ -1,0 +1,97 @@
+name: Orca Issue bridge
+on:
+  issues:
+    types: [opened, labeled]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: Existing issue number for connection verification
+        required: true
+        type: number
+      route:
+        type: choice
+        options: [triage, review]
+        default: triage
+permissions:
+  issues: read
+concurrency:
+  group: orca-issue-${{ github.event.issue.number || inputs.issue_number }}
+  cancel-in-progress: false
+jobs:
+  dispatch:
+    if: github.repository == 'zeke-center/pi-extensions' && !github.event.issue.pull_request
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Route selected issue event
+        env:
+          TRIAGE_URL: ${{ secrets.ORCA_TRIAGE_WEBHOOK_URL }}
+          REVIEW_URL: ${{ secrets.ORCA_REVIEW_WEBHOOK_URL }}
+          GH_TOKEN: ${{ github.token }}
+          INPUT_ISSUE: ${{ inputs.issue_number }}
+          INPUT_ROUTE: ${{ inputs.route }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, urllib.request
+          with open(os.environ["GITHUB_EVENT_PATH"]) as f:
+              event = json.load(f)
+          kind = os.environ["GITHUB_EVENT_NAME"]
+          issue = event.get("issue", {})
+          labels = {x["name"] for x in issue.get("labels", [])}
+          route = None
+          if kind == "workflow_dispatch":
+              number = int(os.environ["INPUT_ISSUE"])
+              req = urllib.request.Request(
+                  "https://api.github.com/repos/zeke-center/pi-extensions/issues/" + str(number),
+                  headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json"})
+              with urllib.request.urlopen(req, timeout=20) as response:
+                  issue = json.load(response)
+              if "pull_request" in issue:
+                  raise SystemExit("Pull requests are excluded")
+              route = os.environ["INPUT_ROUTE"]
+          elif kind == "issues" and event.get("action") == "opened":
+              route = "triage"
+          elif kind == "issues" and event.get("action") == "labeled":
+              label = event["label"]["name"]
+              if label in ("orca:待修复", "hifox:待修复"):
+                  route = "triage"
+              elif label in ("orca:待审核", "hifox:待审核"):
+                  route = "review"
+          elif kind == "issue_comment" and ("orca:需信息" in labels or "hifox:需信息" in labels):
+              if event.get("comment", {}).get("user", {}).get("type") != "Bot":
+                  route = "triage"
+          if route is None:
+              print("Event does not require an Orca run")
+              sys.exit(0)
+          url = os.environ["TRIAGE_URL" if route == "triage" else "REVIEW_URL"]
+          if not url:
+              print("Orca webhook secret is not configured; nothing was dispatched")
+              sys.exit(0)
+          if not url.startswith("https://"):
+              raise SystemExit("Webhook must use HTTPS")
+          payload = {
+              "repo": "zeke-center/pi-extensions",
+              "route": route,
+              "issue_number": issue["number"],
+              "issue_url": issue["html_url"],
+              "title": issue["title"],
+              "body": issue.get("body") or "",
+              "comment": event.get("comment", {}).get("body"),
+              "actor": event.get("sender", {}).get("login"),
+              "event_name": kind,
+              "action": event.get("action", "manual"),
+              "delivery_key": os.environ["GITHUB_REPOSITORY"] + ":" + os.environ["GITHUB_RUN_ID"],
+          }
+          req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+              headers={"Content-Type": "application/json"}, method="POST")
+          try:
+              with urllib.request.urlopen(req, timeout=30) as response:
+                  if response.status not in (200, 201, 202, 204):
+                      raise RuntimeError("Unexpected webhook status")
+          except Exception as error:
+              print("Webhook delivery failed:", type(error).__name__)
+              sys.exit(1)
+          print("Orca event accepted:", route, issue["number"])
+          PY
